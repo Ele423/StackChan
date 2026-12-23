@@ -38,7 +38,7 @@ jobs:
           git -C xiaozhi-esp32 apply ../patches/xiaozhi-esp32.patch
           git -C xiaozhi-esp32 diff --check
           actual="$(git -C xiaozhi-esp32 diff --name-only | sort)"
-          expected="$(printf 'main/application.cc\\nmain/application.h')"
+          expected="$(printf 'main/application.cc\nmain/application.h')"
           test "$actual" = "$expected"
           git -C xiaozhi-esp32 diff --stat
           git -C xiaozhi-esp32 diff -- main/application.h main/application.cc
