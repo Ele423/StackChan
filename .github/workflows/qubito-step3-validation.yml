@@ -1,0 +1,50 @@
+name: Qubito Step 3 validation
+
+on:
+  push:
+    branches:
+      - qubito-step3-validation
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    name: Host tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out validation branch
+        uses: actions/checkout@v4
+
+      - name: Configure host tests
+        run: cmake -S firmware/tests -B "${RUNNER_TEMP}/qubito-ai-service-tests"
+
+      - name: Build host tests
+        run: cmake --build "${RUNNER_TEMP}/qubito-ai-service-tests" --parallel 2
+
+      - name: Run host tests
+        run: ctest --test-dir "${RUNNER_TEMP}/qubito-ai-service-tests" --output-on-failure
+
+  esp-idf-build:
+    name: Clean ESP-IDF v6.1.1 build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: espressif/idf:v6.1.1
+    env:
+      IDF_GIT_SAFE_DIR: ${{ github.workspace }}
+    steps:
+      - name: Check out validation branch
+        uses: actions/checkout@v4
+
+      - name: Fetch pinned dependencies and apply XiaoZhi patch
+        working-directory: firmware
+        run: |
+          python fetch_repos.py
+          test "$(git -C xiaozhi-esp32 rev-parse HEAD)" = "49b4380b3faa0ceadd28a3e78af0f311c46c57e"
+          git -C xiaozhi-esp32 diff --stat
+
+      - name: Build firmware from a clean checkout
+        working-directory: firmware
+        run: idf.py build
