@@ -61,6 +61,9 @@ jobs:
 
       - name: 4. Clean ESP-IDF build
         working-directory: firmware
+        shell: bash
         run: |
-          rm -rf build
+          export IDF_PATH="${IDF_PATH:-/opt/esp/idf}"
+          source "${IDF_PATH}/export.sh"
+          command -v idf.py
           idf.py build
