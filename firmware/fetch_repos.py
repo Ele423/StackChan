@@ -1,3 +1,4 @@
+import argparse
 import os
 import subprocess
 import json
@@ -61,7 +62,7 @@ def clone_or_update_repo(
         apply_repo_patch(path, patch_full_path)
 
 
-def fetch_dependencies():
+def fetch_dependencies(skip_patches=False):
     script_dir = os.path.dirname(os.path.abspath(__file__))
     config_path = os.path.join(script_dir, "repos.json")
 
@@ -72,11 +73,18 @@ def fetch_dependencies():
         repo_path = os.path.join(script_dir, repo["path"])
         branch = repo.get("branch")
         with_submodules = repo.get("with_submodules", False)
-        patch = repo.get("patch")
+        patch = None if skip_patches else repo.get("patch")
         if patch and not os.path.isabs(patch):
             patch = os.path.join(script_dir, patch)
         clone_or_update_repo(repo["url"], repo_path, branch, with_submodules, patch)
 
 
 if __name__ == "__main__":
-    fetch_dependencies()
+    parser = argparse.ArgumentParser(description="Fetch firmware dependencies")
+    parser.add_argument(
+        "--skip-patches",
+        action="store_true",
+        help="Fetch dependencies without applying repository patches",
+    )
+    args = parser.parse_args()
+    fetch_dependencies(skip_patches=args.skip_patches)
