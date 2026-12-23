@@ -36,7 +36,7 @@ def apply_repo_patch(path, patch_path):
 
 
 def clone_or_update_repo(
-    repo_url, path, ref=None, with_submodules=False, patch_path=None
+    repo_url, path, ref=None, with_submodules=False, patch_paths=None
 ):
     if not os.path.exists(path):
         subprocess.run(["git", "clone", repo_url, path], check=True)
@@ -52,12 +52,12 @@ def clone_or_update_repo(
             check=True,
         )
 
-    # 应用 patch
-    if patch_path:
+    # Apply patches in the configured order, against the same pinned checkout.
+    for patch_path in patch_paths or []:
         patch_full_path = (
             patch_path
             if os.path.isabs(patch_path)
-            else os.path.join(os.getcwd(), patch_path)
+            else os.path.join(os.path.dirname(os.path.abspath(__file__)), patch_path)
         )
         apply_repo_patch(path, patch_full_path)
 
@@ -73,10 +73,14 @@ def fetch_dependencies(skip_patches=False):
         repo_path = os.path.join(script_dir, repo["path"])
         branch = repo.get("branch")
         with_submodules = repo.get("with_submodules", False)
-        patch = None if skip_patches else repo.get("patch")
-        if patch and not os.path.isabs(patch):
-            patch = os.path.join(script_dir, patch)
-        clone_or_update_repo(repo["url"], repo_path, branch, with_submodules, patch)
+        patches = [] if skip_patches else repo.get("patches", [])
+        # Backward compatibility for dependency entries using the original
+        # single-patch field.
+        if not patches and repo.get("patch"):
+            patches = [repo["patch"]]
+        clone_or_update_repo(
+            repo["url"], repo_path, branch, with_submodules, patches
+        )
 
 
 if __name__ == "__main__":
