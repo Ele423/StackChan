@@ -103,7 +103,7 @@ index f2b9a00..68f01d1 100644
 +    int AddDeviceStateChangeListener(DeviceStateMachine::StateCallback callback);
 +    void RemoveDeviceStateChangeListener(int listener_id);
      bool IsVoiceDetected() const { return audio_service_.IsVoiceDetected(); }
-
+ 
 @@ -180,7 +180,6 @@ private:
      void CheckAssetsVersion();
      void CheckNewVersion();
@@ -111,7 +111,7 @@ index f2b9a00..68f01d1 100644
 -    void ShowActivationCode(const std::string& code, const std::string& message);
      void SetListeningMode(ListeningMode mode);
      ListeningMode GetDefaultListeningMode() const;
-
+ 
 diff --git a/main/boards/common/esp_video.cc b/main/boards/common/esp_video.cc
 index 2f31a49..4cf6f63 100644
 --- a/main/boards/common/esp_video.cc
