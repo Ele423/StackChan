@@ -21,31 +21,18 @@ jobs:
       - name: Check out validation branch
         uses: actions/checkout@v4
 
-      - name: Fetch exact pinned dependencies without applying patches
+      - name: Fetch pinned dependencies and apply configured patches
         working-directory: firmware
         run: |
-          python fetch_repos.py --skip-patches
+          python fetch_repos.py
           actual_sha="$(git -C xiaozhi-esp32 rev-parse HEAD)"
           echo "Fetched XiaoZhi SHA: ${actual_sha}"
           test "${actual_sha}" = "49b4380b3faa0ceadd28a3e78aaf0f311c46c57e"
-
-      - name: 1. Check and apply official StackChan baseline compatibility patch
-        working-directory: firmware
-        run: |
-          git -C xiaozhi-esp32 apply --check ../patches/xiaozhi-esp32-stackchan-baseline.patch
-          git -C xiaozhi-esp32 apply ../patches/xiaozhi-esp32-stackchan-baseline.patch
-          git -C xiaozhi-esp32 diff --check
-          git -C xiaozhi-esp32 diff --stat
-
-      - name: 2. Check and apply isolated Qubito Step 3 lifecycle patch
-        working-directory: firmware
-        run: |
-          git -C xiaozhi-esp32 apply --check ../patches/xiaozhi-esp32.patch
-          git -C xiaozhi-esp32 apply ../patches/xiaozhi-esp32.patch
           git -C xiaozhi-esp32 diff --check
           actual="$(git -C xiaozhi-esp32 diff --name-only | sort)"
-          expected="$(printf 'main/application.cc\nmain/application.h\nmain/boards/common/esp_video.cc\nmain/boards/common/esp_video.h\nmain/boards/common/i2c_device.cc\nmain/boards/common/i2c_device.h\nmain/boards/common/wifi_board.h\nmain/boards/m5stack/core-s3/cores3_audio_codec.cc\nmain/boards/m5stack/core-s3/cores3_audio_codec.h\nmain/ota.cc\nmain/ota.h')"
-          test "$actual" = "$expected"
+          expected="$(printf 'main/application.cc\\nmain/application.h\\nmain/boards/common/esp_video.cc\\nmain/boards/common/esp_video.h\\nmain/boards/common/i2c_device.cc\\nmain/boards/common/i2c_device.h\\nmain/boards/common/wifi_board.h\\nmain/boards/m5stack/core-s3/cores3_audio_codec.cc\\nmain/boards/m5stack/core-s3/cores3_audio_codec.h\\nmain/ota.cc\\nmain/ota.h')"
+          test "${actual}" = "${expected}"
+          echo "Both configured patches applied in order to the pinned XiaoZhi checkout."
           git -C xiaozhi-esp32 diff --stat
           git -C xiaozhi-esp32 diff -- main/application.h main/application.cc
 
