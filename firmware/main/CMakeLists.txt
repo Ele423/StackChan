@@ -23,6 +23,12 @@ file(GLOB_RECURSE STACK_CHAN_SOURCES
     "stackchan/*.cc"
     "stackchan/*.cpp"
 )
+# Qubito AI Service foundation (provider-independent interface and mocks).
+list(APPEND STACK_CHAN_SOURCES
+    "ai_service/ai_service_factory.cpp"
+    "ai_service/providers/mock_provider.cpp"
+)
+
 set(STACK_CHAN_INCLUDE_DIRS 
     "."
 )

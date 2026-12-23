@@ -11,6 +11,23 @@ config STACKCHAN_SERVER_URL
 
 endmenu
 
+menu "Qubito AI Service"
+
+choice QUBITO_AI_SERVICE_PROVIDER
+    prompt "AI Service Provider"
+    default QUBITO_AI_SERVICE_PROVIDER_MOCK_A
+    help
+        Select the provider implementation used by the Qubito AI Service factory.
+        Mock providers are used for interface validation in this initial phase.
+
+    config QUBITO_AI_SERVICE_PROVIDER_MOCK_A
+        bool "Mock Provider A"
+    config QUBITO_AI_SERVICE_PROVIDER_MOCK_B
+        bool "Mock Provider B"
+endchoice
+
+endmenu
+
 menu "Xiaozhi Assistant"
 
 config OTA_URL
