@@ -30,7 +30,7 @@ jobs:
           test "${actual_sha}" = "49b4380b3faa0ceadd28a3e78aaf0f311c46c57e"
           git -C xiaozhi-esp32 diff --check
           actual="$(git -C xiaozhi-esp32 diff --name-only | sort)"
-          expected="$(printf 'main/application.cc\\nmain/application.h\\nmain/boards/common/esp_video.cc\\nmain/boards/common/esp_video.h\\nmain/boards/common/i2c_device.cc\\nmain/boards/common/i2c_device.h\\nmain/boards/common/wifi_board.h\\nmain/boards/m5stack/core-s3/cores3_audio_codec.cc\\nmain/boards/m5stack/core-s3/cores3_audio_codec.h\\nmain/ota.cc\\nmain/ota.h')"
+          expected="$(printf 'main/application.cc\nmain/application.h\nmain/boards/common/esp_video.cc\nmain/boards/common/esp_video.h\nmain/boards/common/i2c_device.cc\nmain/boards/common/i2c_device.h\nmain/boards/common/wifi_board.h\nmain/boards/m5stack/core-s3/cores3_audio_codec.cc\nmain/boards/m5stack/core-s3/cores3_audio_codec.h\nmain/ota.cc\nmain/ota.h')"
           test "${actual}" = "${expected}"
           echo "Both configured patches applied in order to the pinned XiaoZhi checkout."
           git -C xiaozhi-esp32 diff --stat
