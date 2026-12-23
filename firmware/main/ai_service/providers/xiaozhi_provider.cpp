@@ -73,14 +73,29 @@ AIServiceResult XiaoZhiProvider::startListening() {
         return AIServiceResult::NotInitialized;
     }
 
-    // StartListening is event-based and intentionally accepts the Idle state.
-    app_->StartListening();
-    return AIServiceResult::Ok;
+    // XiaoZhi's event handler starts a conversation only from Idle, can
+    // interrupt Speaking, and can replace an active notification. In other
+    // states the event is ignored or has unrelated audio-test semantics.
+    switch (app_->GetDeviceState()) {
+        case kDeviceStateIdle:
+        case kDeviceStateSpeaking:
+        case kDeviceStateNotifying:
+            app_->StartListening();
+            return AIServiceResult::Ok;
+        default:
+            return AIServiceResult::InvalidState;
+    }
 }
 
 AIServiceResult XiaoZhiProvider::stopListening() {
     if (!initialized_) {
         return AIServiceResult::NotInitialized;
+    }
+
+    // StopListening only ends an active listening session. Do not report
+    // success for states where XiaoZhi's event handler ignores the request.
+    if (app_->GetDeviceState() != kDeviceStateListening) {
+        return AIServiceResult::InvalidState;
     }
 
     app_->StopListening();
