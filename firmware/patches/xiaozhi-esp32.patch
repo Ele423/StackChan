@@ -39,7 +39,7 @@ index 31de205..50096d8 100644
          }
  
          // This will block the loop until the activation is done or timeout
-@@ -725,30 +730,6 @@ void Application::InitializeProtocol() {
+@@ -725,30 +730,14 @@ void Application::InitializeProtocol() {
      protocol_->Start();
  }
  
@@ -67,6 +67,14 @@ index 31de205..50096d8 100644
 -    }
 -}
 -
++int Application::AddDeviceStateChangeListener(DeviceStateMachine::StateCallback callback) {
++    return state_machine_.AddStateChangeListener(callback);
++}
++
++void Application::RemoveDeviceStateChangeListener(int listener_id) {
++    state_machine_.RemoveStateChangeListener(listener_id);
++}
++
  void Application::Alert(const char* status, const char* message, const char* emotion,
                          const std::string_view& sound) {
      ESP_LOGW(TAG, "Alert [%s] %s: %s", emotion, status, message);
@@ -90,6 +98,12 @@ diff --git a/main/application.h b/main/application.h
 index f2b9a00..68f01d1 100644
 --- a/main/application.h
 +++ b/main/application.h
+@@ -70,3 +70,5 @@ public:
+     DeviceState GetDeviceState() const { return state_machine_.GetState(); }
++    int AddDeviceStateChangeListener(DeviceStateMachine::StateCallback callback);
++    void RemoveDeviceStateChangeListener(int listener_id);
+     bool IsVoiceDetected() const { return audio_service_.IsVoiceDetected(); }
+
 @@ -180,7 +180,6 @@ private:
      void CheckAssetsVersion();
      void CheckNewVersion();
@@ -97,7 +111,7 @@ index f2b9a00..68f01d1 100644
 -    void ShowActivationCode(const std::string& code, const std::string& message);
      void SetListeningMode(ListeningMode mode);
      ListeningMode GetDefaultListeningMode() const;
-     
+
 diff --git a/main/boards/common/esp_video.cc b/main/boards/common/esp_video.cc
 index 2f31a49..4cf6f63 100644
 --- a/main/boards/common/esp_video.cc
@@ -578,7 +592,7 @@ index eda3fd7..ce17ee5 100644
      bool HasServerTime() { return has_server_time_; }
      bool StartUpgrade(std::function<void(int progress, size_t speed)> callback);
      static bool Upgrade(const std::string& firmware_url, std::function<void(int progress, size_t speed)> callback);
-@@ -30,18 +30,14 @@ public:
+@@ -30,19 +30,15 @@ public:
      const std::string& GetFirmwareVersion() const { return firmware_version_; }
      const std::string& GetCurrentVersion() const { return current_version_; }
      const std::string& GetFirmwareUrl() const { return firmware_url_; }
