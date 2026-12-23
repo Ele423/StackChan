@@ -25,7 +25,9 @@ jobs:
         working-directory: firmware
         run: |
           python fetch_repos.py --skip-patches
-          test "$(git -C xiaozhi-esp32 rev-parse HEAD)" = "49b4380b3faa0ceadd28a3e78af0f311c46c57e"
+          actual_sha="$(git -C xiaozhi-esp32 rev-parse HEAD)"
+          echo "Fetched XiaoZhi SHA: ${actual_sha}"
+          test "${actual_sha}" = "49b4380b3faa0ceadd28a3e78af0f311c46c57e"
 
       - name: 1. Check patch against exact pinned XiaoZhi source
         working-directory: firmware
