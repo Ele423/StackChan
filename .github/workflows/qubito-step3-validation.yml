@@ -45,6 +45,11 @@ jobs:
           git -C xiaozhi-esp32 diff --stat
           git -C xiaozhi-esp32 diff -- main/application.h main/application.cc
 
+      - name: Install host-test build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake build-essential
+
       - name: 3. Configure host tests
         run: cmake -S firmware/tests -B "${RUNNER_TEMP}/qubito-ai-service-tests"
 
