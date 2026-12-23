@@ -9,27 +9,10 @@ permissions:
   contents: read
 
 jobs:
-  host-tests:
-    name: Host tests
+  step3-validation:
+    name: Step 3 validation (ordered)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Check out validation branch
-        uses: actions/checkout@v4
-
-      - name: Configure host tests
-        run: cmake -S firmware/tests -B "${RUNNER_TEMP}/qubito-ai-service-tests"
-
-      - name: Build host tests
-        run: cmake --build "${RUNNER_TEMP}/qubito-ai-service-tests" --parallel 2
-
-      - name: Run host tests
-        run: ctest --test-dir "${RUNNER_TEMP}/qubito-ai-service-tests" --output-on-failure
-
-  esp-idf-build:
-    name: Clean ESP-IDF v6.1.1 build
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     container:
       image: espressif/idf:v6.1.1
     env:
@@ -38,13 +21,39 @@ jobs:
       - name: Check out validation branch
         uses: actions/checkout@v4
 
-      - name: Fetch pinned dependencies and apply XiaoZhi patch
+      - name: Fetch exact pinned dependencies without applying patches
         working-directory: firmware
         run: |
-          python fetch_repos.py
+          python fetch_repos.py --skip-patches
           test "$(git -C xiaozhi-esp32 rev-parse HEAD)" = "49b4380b3faa0ceadd28a3e78af0f311c46c57e"
-          git -C xiaozhi-esp32 diff --stat
 
-      - name: Build firmware from a clean checkout
+      - name: 1. Check patch against exact pinned XiaoZhi source
         working-directory: firmware
-        run: idf.py build
+        run: |
+          git -C xiaozhi-esp32 apply --check ../patches/xiaozhi-esp32.patch
+
+      - name: 2. Apply patch and verify resulting diff
+        working-directory: firmware
+        run: |
+          git -C xiaozhi-esp32 apply ../patches/xiaozhi-esp32.patch
+          git -C xiaozhi-esp32 diff --check
+          actual="$(git -C xiaozhi-esp32 diff --name-only | sort)"
+          expected="$(printf 'main/application.cc\\nmain/application.h')"
+          test "$actual" = "$expected"
+          git -C xiaozhi-esp32 diff --stat
+          git -C xiaozhi-esp32 diff -- main/application.h main/application.cc
+
+      - name: 3. Configure host tests
+        run: cmake -S firmware/tests -B "${RUNNER_TEMP}/qubito-ai-service-tests"
+
+      - name: 3. Build host tests
+        run: cmake --build "${RUNNER_TEMP}/qubito-ai-service-tests" --parallel 2
+
+      - name: 3. Run host tests
+        run: ctest --test-dir "${RUNNER_TEMP}/qubito-ai-service-tests" --output-on-failure
+
+      - name: 4. Clean ESP-IDF build
+        working-directory: firmware
+        run: |
+          rm -rf build
+          idf.py build
