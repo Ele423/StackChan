@@ -1,4 +1,4 @@
-import argparse
+import argparse  # CI can fetch pinned sources before applying a patch
 import os
 import subprocess
 import json
