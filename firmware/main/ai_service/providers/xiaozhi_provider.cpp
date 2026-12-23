@@ -26,17 +26,21 @@ AIServiceResult XiaoZhiProvider::initialize(
     app_ = &Application::GetInstance();
     callback_ = std::move(callback);
 
+    // Capture the application and callback by value. DeviceStateMachine copies
+    // listeners before invoking them, so capturing this would permit a copied
+    // listener to outlive the provider during teardown.
+    auto* const app = app_;
+    auto state_callback = callback_;
     listener_id_ = app_->AddDeviceStateChangeListener(
-        [this](DeviceState, DeviceState new_state) {
-            if (!callback_) {
+        [app, callback = std::move(state_callback)](DeviceState, DeviceState new_state) {
+            if (!callback) {
                 return;
             }
 
             // DeviceStateMachine invokes listeners in the transition caller's
             // context. Defer user callbacks to XiaoZhi's main event loop.
-            auto callback = callback_;
-            const auto mapped_state = mapState(static_cast<int>(new_state));
-            app_->Schedule([callback = std::move(callback), mapped_state]() {
+            const auto mapped_state = XiaoZhiProvider::mapState(static_cast<int>(new_state));
+            app->Schedule([callback, mapped_state]() {
                 AIServiceEvent event;
                 event.type = AIServiceEventType::StateChanged;
                 event.state = mapped_state;
@@ -103,7 +107,14 @@ AIServiceResult XiaoZhiProvider::abortConversation() {
         return AIServiceResult::InvalidState;
     }
 
-    app_->AbortSpeaking(kAbortReasonNone);
+    // AbortSpeaking touches protocol state and is not documented as a
+    // cross-task API. Marshal it onto XiaoZhi's main application task.
+    auto* const app = app_;
+    app_->Schedule([app]() {
+        if (app->GetDeviceState() == kDeviceStateSpeaking) {
+            app->AbortSpeaking(kAbortReasonNone);
+        }
+    });
     return AIServiceResult::Ok;
 }
 
@@ -151,10 +162,14 @@ void XiaoZhiProvider::emitCurrentState() {
         return;
     }
 
-    AIServiceEvent event;
-    event.type = AIServiceEventType::StateChanged;
-    event.state = state();
-    callback_(event);
+    auto callback = callback_;
+    const auto current_state = state();
+    app_->Schedule([callback = std::move(callback), current_state]() {
+        AIServiceEvent event;
+        event.type = AIServiceEventType::StateChanged;
+        event.state = current_state;
+        callback(event);
+    });
 }
 
 }  // namespace qubito::ai
