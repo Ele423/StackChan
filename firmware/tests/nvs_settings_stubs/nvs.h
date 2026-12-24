@@ -8,7 +8,7 @@ using nvs_handle_t = std::uint32_t;
 constexpr esp_err_t ESP_OK = 0;
 constexpr esp_err_t ESP_FAIL = -1;
 constexpr esp_err_t ESP_ERR_NVS_NOT_FOUND = 0x1102;
-constexpr esp_err_t ESP_ERR_INVALID_SIZE = 0x102;
+constexpr esp_err_t ESP_ERR_INVALID_SIZE = 0x109;
 constexpr esp_err_t ESP_ERR_INVALID_ARG = 0x102;
 
 constexpr int NVS_READONLY = 0;
