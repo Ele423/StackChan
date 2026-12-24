@@ -10,6 +10,8 @@
 #include <apps/apps.h>
 #include <hal/hal.h>
 #include <hal/hal_toggles.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 using namespace mooncake;
 using namespace smooth_ui_toolkit;
@@ -20,8 +22,13 @@ extern "C" void app_main(void)
     mclog::set_level(mclog::level_info);
     mclog::set_time_format(mclog::time_format_unix_milliseconds);
 
-    // HAL init
-    GetHAL().init();
+    // HAL init. Fail closed: never continue normal startup with unavailable NVS.
+    if (!GetHAL().init()) {
+        mclog::tagError("MAIN", "HAL initialization failed; stopping startup without erasing NVS");
+        for (;;) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
 
     // Setup ui hal
     ui_hal::on_delay([](uint32_t ms) { GetHAL().delay(ms); });
