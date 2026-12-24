@@ -13,6 +13,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Fetch pinned firmware dependencies
+        shell: bash
+        run: |
+          cd firmware
+          python3 fetch_repos.py
       - name: Clean build and inspect
         shell: bash
         run: |
