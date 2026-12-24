@@ -48,13 +48,13 @@ bool LoadLocalAIServiceSettings(LocalAIServiceSettings& settings) {
         return ok(err == ESP_OK ? ESP_ERR_INVALID_SIZE : err);
     }
 
-    std::string model(size, '\\0');
+    std::string model(size, '\0');
     err = nvs_get_str(handle, KEY, model.data(), &size);
     nvs_close(handle);
     if (!ok(err)) return false;
 
     // Defend against inconsistent/corrupt NVS data and unexpected size changes.
-    if (size == 0 || size > model.size() || model[size - 1] != '\\0' ||
+    if (size == 0 || size > model.size() || model[size - 1] != '\0' ||
         size > MAX_LEN + 1) {
         return ok(ESP_ERR_INVALID_SIZE);
     }
