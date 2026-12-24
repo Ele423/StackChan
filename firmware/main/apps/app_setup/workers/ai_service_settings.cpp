@@ -54,6 +54,7 @@ AIServiceSettingsWorker::AIServiceSettingsWorker() {
     lv_obj_add_event_cb(_keyboard, onEvent, LV_EVENT_CANCEL, this);
     lv_obj_add_flag(_keyboard, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_event_cb(_model, onEvent, LV_EVENT_FOCUSED, this);
+    lv_obj_add_event_cb(_model, onEvent, LV_EVENT_CLICKED, this);
     load();
 }
 AIServiceSettingsWorker::~AIServiceSettingsWorker() {
@@ -97,7 +98,8 @@ void AIServiceSettingsWorker::onEvent(lv_event_t* event) {
     auto* self = static_cast<AIServiceSettingsWorker*>(lv_event_get_user_data(event));
     auto* target = static_cast<lv_obj_t*>(lv_event_get_target(event));
     auto code = lv_event_get_code(event);
-    if (target == self->_model && code == LV_EVENT_FOCUSED) self->showKeyboard(true);
+    if (target == self->_model && (code == LV_EVENT_FOCUSED || code == LV_EVENT_CLICKED))
+        self->showKeyboard(true);
     else if (target == self->_keyboard && (code == LV_EVENT_READY || code == LV_EVENT_CANCEL))
         self->showKeyboard(false);
     else if (target == self->_save && code == LV_EVENT_CLICKED) self->save();
