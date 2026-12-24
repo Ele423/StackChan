@@ -3,6 +3,9 @@ on:
   push:
     branches: [qubito-b1-local-settings]
   workflow_dispatch:
+concurrency:
+  group: qubito-b1-ci-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
