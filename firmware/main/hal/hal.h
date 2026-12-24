@@ -180,7 +180,7 @@ private:
  */
 class Hal {
 public:
-    void init();
+    bool init();
 
     /* --------------------------------- System --------------------------------- */
     void delay(std::uint32_t ms);
