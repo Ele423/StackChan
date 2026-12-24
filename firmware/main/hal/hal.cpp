@@ -20,17 +20,18 @@ Hal& GetHAL()
     return *_hal_instance.get();
 }
 
-void Hal::init()
+bool Hal::init()
 {
     mclog::tagInfo(_tag, "init");
 
     // Initialize NVS
     esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
+    if (ret != ESP_OK) {
+        mclog::tagError(_tag,
+                        "NVS initialization failed ({}); refusing to erase existing NVS data",
+                        esp_err_to_name(ret));
+        return false;
     }
-    ESP_ERROR_CHECK(ret);
 
     xiaozhi_board_init();
     xiaozhi_mcp_init();
@@ -40,6 +41,7 @@ void Hal::init()
     imu_init();
     servo_init();
     lvgl_init();
+    return true;
 }
 
 /* -------------------------------------------------------------------------- */
