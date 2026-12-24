@@ -100,7 +100,7 @@ esp_err_t nvs_set_str(nvs_handle_t, const char*, const char* value) {
         return error;
     }
     db.pending = value;
-    db.pending.push_back('\\0');
+    db.pending.push_back('\0');
     db.has_pending = true;
     return ESP_OK;
 }
