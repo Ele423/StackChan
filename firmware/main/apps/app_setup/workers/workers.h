@@ -320,6 +320,22 @@ private:
  * @brief
  *
  */
+class OtaAcceptWorker : public WorkerBase {
+public:
+    OtaAcceptWorker();
+    ~OtaAcceptWorker() override;
+    void update() override;
+
+private:
+    lv_obj_t* _panel = nullptr;
+    lv_obj_t* _status = nullptr;
+    lv_obj_t* _accept = nullptr;
+    lv_obj_t* _cancel = nullptr;
+    bool _accept_clicked = false;
+    bool _cancel_clicked = false;
+    static void onEvent(lv_event_t* event);
+};
+
 class AIServiceSettingsWorker : public WorkerBase {
 public:
     AIServiceSettingsWorker();
