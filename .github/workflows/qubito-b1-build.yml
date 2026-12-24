@@ -1,4 +1,5 @@
 name: Qubito B1 clean build
+# NVS simulator terminator semantics verified after the first test run.
 on:
   push:
     branches: [qubito-b1-local-settings]
