@@ -320,6 +320,24 @@ private:
  * @brief
  *
  */
+class AIServiceSettingsWorker : public WorkerBase {
+public:
+    AIServiceSettingsWorker();
+    ~AIServiceSettingsWorker() override;
+private:
+    lv_obj_t* _panel = nullptr;
+    lv_obj_t* _model = nullptr;
+    lv_obj_t* _keyboard = nullptr;
+    lv_obj_t* _status = nullptr;
+    lv_obj_t* _save = nullptr;
+    lv_obj_t* _back = nullptr;
+    bool _loaded = false;
+    void load();
+    void save();
+    void showKeyboard(bool show);
+    static void onEvent(lv_event_t* event);
+};
+
 class XiaozhiPowerSavingWorker : public WorkerBase {
 public:
     XiaozhiPowerSavingWorker();
