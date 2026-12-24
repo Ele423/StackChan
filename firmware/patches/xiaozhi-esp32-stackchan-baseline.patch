@@ -16,10 +16,10 @@ index 31de205..50096d8 100644
      int retry_delay = 10;  // Initial retry delay in seconds
  
      auto& board = Board::GetInstance();
-@@ -499,15 +501,18 @@ void Application::CheckNewVersion() {
+@@ -499,15 +501,17 @@ void Application::CheckNewVersion() {
  
          // No new version, mark the current version as valid
-         ota_->MarkCurrentVersionValid();
+-        ota_->MarkCurrentVersionValid();
 -        if (!ota_->HasActivationCode() && !ota_->HasActivationChallenge()) {
 +        if (ota_->RequiresAppBinding()) {
 +            GetHAL().requestAppSetup();
