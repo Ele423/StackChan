@@ -1,5 +1,6 @@
 #include "workers.h"
 #include "ai_service/ai_service_settings.h"
+#include <esp_ota_ops.h>
 
 using namespace setup_workers;
 
@@ -103,4 +104,96 @@ void AIServiceSettingsWorker::onEvent(lv_event_t* event) {
         self->showKeyboard(false);
     else if (target == self->_save && code == LV_EVENT_CLICKED) self->save();
     else if (target == self->_back && code == LV_EVENT_CLICKED) self->_is_done = true;
+}
+
+
+OtaAcceptWorker::OtaAcceptWorker() {
+    _panel = lv_obj_create(lv_screen_active());
+    lv_obj_set_size(_panel, 320, 240);
+    lv_obj_center(_panel);
+    lv_obj_set_style_radius(_panel, 0, 0);
+    lv_obj_set_style_border_width(_panel, 0, 0);
+    lv_obj_set_style_pad_all(_panel, 0, 0);
+    lv_obj_set_style_bg_color(_panel, lv_color_hex(0xEDF4FF), 0);
+    lv_obj_remove_flag(_panel, LV_OBJ_FLAG_SCROLLABLE);
+
+    auto* title = lv_label_create(_panel);
+    lv_label_set_text(title, "Firmware validation");
+    lv_obj_set_style_text_color(title, lv_color_hex(0x26206A), 0);
+    lv_obj_set_pos(title, 12, 12);
+
+    _status = lv_label_create(_panel);
+    lv_obj_set_width(_status, 296);
+    lv_obj_set_style_text_color(_status, lv_color_hex(0x26206A), 0);
+    lv_obj_set_pos(_status, 12, 52);
+
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+    if (running == nullptr ||
+        esp_ota_get_state_partition(running, &state) != ESP_OK ||
+        state != ESP_OTA_IMG_PENDING_VERIFY) {
+        lv_label_set_text(_status, "No firmware is awaiting validation.");
+    } else {
+        lv_label_set_text(_status,
+            "Test the device first. Accept only after all checks pass. "
+            "Otherwise reboot to let rollback restore the previous image.");
+    }
+
+    _accept = lv_button_create(_panel);
+    lv_obj_set_size(_accept, 136, 44);
+    lv_obj_set_pos(_accept, 164, 176);
+    auto* accept_text = lv_label_create(_accept);
+    lv_label_set_text(accept_text, "Accept build");
+    lv_obj_center(accept_text);
+    lv_obj_add_event_cb(_accept, onEvent, LV_EVENT_CLICKED, this);
+
+    _cancel = lv_button_create(_panel);
+    lv_obj_set_size(_cancel, 112, 44);
+    lv_obj_set_pos(_cancel, 28, 176);
+    auto* cancel_text = lv_label_create(_cancel);
+    lv_label_set_text(cancel_text, "Back");
+    lv_obj_center(cancel_text);
+    lv_obj_add_event_cb(_cancel, onEvent, LV_EVENT_CLICKED, this);
+
+    if (running == nullptr || state != ESP_OTA_IMG_PENDING_VERIFY) {
+        lv_obj_add_state(_accept, LV_STATE_DISABLED);
+    }
+}
+
+OtaAcceptWorker::~OtaAcceptWorker() {
+    if (_panel) lv_obj_delete(_panel);
+}
+
+void OtaAcceptWorker::onEvent(lv_event_t* event) {
+    auto* self = static_cast<OtaAcceptWorker*>(lv_event_get_user_data(event));
+    auto* target = static_cast<lv_obj_t*>(lv_event_get_target(event));
+    if (target == self->_accept) self->_accept_clicked = true;
+    else if (target == self->_cancel) self->_cancel_clicked = true;
+}
+
+void OtaAcceptWorker::update() {
+    if (_cancel_clicked) {
+        _is_done = true;
+        return;
+    }
+    if (!_accept_clicked) return;
+    _accept_clicked = false;
+
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+    if (running == nullptr ||
+        esp_ota_get_state_partition(running, &state) != ESP_OK ||
+        state != ESP_OTA_IMG_PENDING_VERIFY) {
+        lv_label_set_text(_status, "No pending test image. Nothing changed.");
+        lv_obj_add_state(_accept, LV_STATE_DISABLED);
+        return;
+    }
+
+    esp_err_t result = esp_ota_mark_app_valid_cancel_rollback();
+    if (result == ESP_OK) {
+        lv_label_set_text(_status, "Firmware accepted. Rollback protection cleared.");
+        _is_done = true;
+    } else {
+        lv_label_set_text(_status, "Acceptance failed. Image remains unconfirmed; retry or reboot.");
+    }
 }
