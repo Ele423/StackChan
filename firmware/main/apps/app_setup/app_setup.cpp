@@ -141,6 +141,11 @@ void AppSetup::onOpen()
                      _need_warm_reset = true;
                      _worker          = std::make_unique<SystemUpdateWorker>();
                  }},
+                {"Validate test firmware",
+                 [&]() {
+                     _destroy_menu = true;
+                     _worker = std::make_unique<OtaAcceptWorker>();
+                 }},
                 //  {"Factory Reset",
                 //   [&]() {
                 //       _destroy_menu = true;
