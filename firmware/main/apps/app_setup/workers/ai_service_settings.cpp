@@ -79,10 +79,9 @@ void AIServiceSettingsWorker::save() {
     if (qubito::ai::SaveLocalAIServiceSettings(settings)) {
         lv_label_set_text(_status, "Saved locally");
     } else {
-        lv_label_set_text(_status, "Save failed. Reopen to reload.");
-        _loaded = false;
-        lv_obj_add_state(_model, LV_STATE_DISABLED);
-        lv_obj_add_state(_save, LV_STATE_DISABLED);
+        // Keep the entered value editable so a transient storage failure can
+        // be retried without leaving the page or losing the user's input.
+        lv_label_set_text(_status, "Not saved. Check ASCII/96 chars; retry.");
     }
 }
 void AIServiceSettingsWorker::showKeyboard(bool show) {
