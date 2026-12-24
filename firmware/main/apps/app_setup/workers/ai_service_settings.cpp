@@ -29,9 +29,9 @@ AIServiceSettingsWorker::AIServiceSettingsWorker() {
     lv_obj_set_style_pad_all(_panel, 0, 0);
     lv_obj_set_style_bg_color(_panel, lv_color_hex(0xEDF4FF), 0);
     lv_obj_remove_flag(_panel, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_pos(label(_panel, "AI Service"), 12, 8);
-    lv_obj_set_pos(label(_panel, "XiaoZhi: active (cloud model)"), 12, 34);
-    lv_obj_set_pos(label(_panel, "Direct AI model (future use)"), 12, 62);
+    lv_obj_set_pos(label(_panel, "AI Service settings"), 12, 8);
+    lv_obj_set_pos(label(_panel, "XiaoZhi: unchanged (StackChan World)"), 12, 34);
+    lv_obj_set_pos(label(_panel, "Direct AI model ID (stored only)"), 12, 62);
     _model = lv_textarea_create(_panel);
     lv_obj_set_size(_model, 292, 40);
     lv_obj_set_pos(_model, 12, 86);
@@ -65,7 +65,7 @@ void AIServiceSettingsWorker::load() {
     _loaded = qubito::ai::LoadLocalAIServiceSettings(settings);
     lv_textarea_set_text(_model, _loaded ? settings.direct_model.c_str() : "");
     if (_loaded) {
-        lv_label_set_text(_status, "XiaoZhi model: StackChan World");
+        lv_label_set_text(_status, "XiaoZhi remains unchanged");
     } else {
         lv_obj_add_state(_model, LV_STATE_DISABLED);
         lv_obj_add_state(_save, LV_STATE_DISABLED);
