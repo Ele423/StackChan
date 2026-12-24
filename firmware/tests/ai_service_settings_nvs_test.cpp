@@ -149,6 +149,13 @@ int main() {
     check(nvs_mock::open_handles() == 0, "missing namespace leaves no open handle");
 
     nvs_mock::reset();
+    nvs_handle_t empty_namespace{};
+    check(nvs_open("qubito_ai", NVS_READWRITE, &empty_namespace) == ESP_OK,
+          "create empty namespace for missing-key test");
+    nvs_close(empty_namespace);
+    expect_load(true, "missing key in existing namespace loads as empty defaults");
+
+    nvs_mock::reset();
     LocalAIServiceSettings value{"gemini-2.5-flash"};
     check(SaveLocalAIServiceSettings(value), "save ordinary model ID");
     expect_value("gemini-2.5-flash", "load saved model ID");
@@ -167,9 +174,9 @@ int main() {
     check(!SaveLocalAIServiceSettings(value), "reject 97-byte model ID");
     expect_value(previous, "oversized save preserves previous committed value");
 
-    value.direct_model = "bad\\xC3\\xA9";
+    value.direct_model = std::string("bad") + static_cast<char>(0xC3) + static_cast<char>(0xA9);
     check(!SaveLocalAIServiceSettings(value), "reject non-ASCII model ID");
-    value.direct_model = std::string("bad\\0id", 6);
+    value.direct_model = std::string("bad") + '\0' + "id";
     check(!SaveLocalAIServiceSettings(value), "reject embedded NUL");
 
     nvs_mock::reset();
@@ -220,6 +227,6 @@ int main() {
     expect_value(original, "commit failure preserves previous value");
     check(nvs_mock::open_handles() == 0, "commit failure closes handle");
 
-    std::cout << (failures == 0 ? "All NVS settings tests passed.\\n" : "NVS settings tests failed.\\n");
+    std::cout << (failures == 0 ? "All NVS settings tests passed.\n" : "NVS settings tests failed.\n");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
