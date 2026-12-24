@@ -24,7 +24,6 @@ bool Hal::updateFirmware(std::function<void(std::string_view)> onLog)
     }
 
     if (!ota.HasNewVersion()) {
-        ota.MarkCurrentVersionValid();
         mclog::tagInfo(_tag, "no new firmware version available");
         onLog("Already up to date");
         return true;
