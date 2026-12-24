@@ -9,6 +9,7 @@ namespace qubito::ai {
 enum class AIServiceProvider {
     MockA,
     MockB,
+    XiaoZhi,
 };
 
 enum class AIServiceState {

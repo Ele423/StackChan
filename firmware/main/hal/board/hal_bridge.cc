@@ -5,6 +5,7 @@
  */
 #include "hal_bridge.h"
 #include "stackchan_display.h"
+#include "ai_service/ai_service_runtime.h"
 #include <esp_log.h>
 #include <esp_err.h>
 #include <nvs.h>
@@ -116,6 +117,21 @@ void start_xiaozhi_app()
     // Initialize and run the application
     auto& app = Application::GetInstance();
     app.Initialize();
+
+    // Attach the Qubito adapter after XiaoZhi initializes. The adapter observes
+    // this Application and never starts a second protocol/audio lifecycle.
+    const auto service_result = qubito::ai::StartConfiguredAIService(
+        [](const qubito::ai::AIServiceEvent& event) {
+            if (event.type == qubito::ai::AIServiceEventType::StateChanged) {
+                ESP_LOGI(_tag, "Qubito AI Service state: %d",
+                         static_cast<int>(event.state));
+            }
+        });
+    if (service_result != qubito::ai::AIServiceResult::Ok) {
+        ESP_LOGE(_tag, "Failed to attach Qubito AI Service: %d",
+                 static_cast<int>(service_result));
+    }
+
     app.Run();  // This function runs the main event loop and never returns
 }
 

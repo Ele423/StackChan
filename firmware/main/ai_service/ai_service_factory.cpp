@@ -2,6 +2,10 @@
 
 #include "providers/mock_provider.h"
 
+#ifdef ESP_PLATFORM
+#include "providers/xiaozhi_provider.h"
+#endif
+
 namespace qubito::ai {
 
 std::unique_ptr<AIService> CreateAIService(AIServiceProvider provider) {
@@ -10,12 +14,20 @@ std::unique_ptr<AIService> CreateAIService(AIServiceProvider provider) {
             return std::make_unique<MockProviderA>();
         case AIServiceProvider::MockB:
             return std::make_unique<MockProviderB>();
+        case AIServiceProvider::XiaoZhi:
+#ifdef ESP_PLATFORM
+            return std::make_unique<XiaoZhiProvider>();
+#else
+            return nullptr;
+#endif
     }
     return nullptr;
 }
 
 AIServiceProvider GetConfiguredAIServiceProvider() {
-#if defined(CONFIG_QUBITO_AI_SERVICE_PROVIDER_MOCK_B) && CONFIG_QUBITO_AI_SERVICE_PROVIDER_MOCK_B
+#if defined(ESP_PLATFORM) && defined(CONFIG_QUBITO_AI_SERVICE_PROVIDER_XIAOZHI) && CONFIG_QUBITO_AI_SERVICE_PROVIDER_XIAOZHI
+    return AIServiceProvider::XiaoZhi;
+#elif defined(CONFIG_QUBITO_AI_SERVICE_PROVIDER_MOCK_B) && CONFIG_QUBITO_AI_SERVICE_PROVIDER_MOCK_B
     return AIServiceProvider::MockB;
 #else
     return AIServiceProvider::MockA;

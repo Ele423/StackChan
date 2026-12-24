@@ -1,0 +1,60 @@
+name: Qubito Step 3 validation
+
+on:
+  push:
+    branches:
+      - qubito-step3-validation
+
+permissions:
+  contents: read
+
+jobs:
+  step3-validation:
+    name: Step 3 validation (ordered)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    container:
+      image: espressif/idf:v6.1.1
+    env:
+      IDF_GIT_SAFE_DIR: ${{ github.workspace }}
+    steps:
+      - name: Check out validation branch
+        uses: actions/checkout@v4
+
+      - name: Fetch pinned dependencies and apply configured patches
+        working-directory: firmware
+        run: |
+          python fetch_repos.py
+          actual_sha="$(git -C xiaozhi-esp32 rev-parse HEAD)"
+          echo "Fetched XiaoZhi SHA: ${actual_sha}"
+          test "${actual_sha}" = "49b4380b3faa0ceadd28a3e78aaf0f311c46c57e"
+          git -C xiaozhi-esp32 diff --check
+          actual="$(git -C xiaozhi-esp32 diff --name-only | sort)"
+          expected="$(printf 'main/application.cc\nmain/application.h\nmain/boards/common/esp_video.cc\nmain/boards/common/esp_video.h\nmain/boards/common/i2c_device.cc\nmain/boards/common/i2c_device.h\nmain/boards/common/wifi_board.h\nmain/boards/m5stack/core-s3/cores3_audio_codec.cc\nmain/boards/m5stack/core-s3/cores3_audio_codec.h\nmain/ota.cc\nmain/ota.h')"
+          test "${actual}" = "${expected}"
+          echo "Both configured patches applied in order to the pinned XiaoZhi checkout."
+          git -C xiaozhi-esp32 diff --stat
+          git -C xiaozhi-esp32 diff -- main/application.h main/application.cc
+
+      - name: Install host-test build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake build-essential
+
+      - name: 3. Configure host tests
+        run: cmake -S firmware/tests -B "${RUNNER_TEMP}/qubito-ai-service-tests"
+
+      - name: 3. Build host tests
+        run: cmake --build "${RUNNER_TEMP}/qubito-ai-service-tests" --parallel 2
+
+      - name: 3. Run host tests
+        run: ctest --test-dir "${RUNNER_TEMP}/qubito-ai-service-tests" --output-on-failure
+
+      - name: 4. Clean ESP-IDF build
+        working-directory: firmware
+        shell: bash
+        run: |
+          export IDF_PATH="${IDF_PATH:-/opt/esp/idf}"
+          source "${IDF_PATH}/export.sh"
+          command -v idf.py
+          idf.py build

@@ -23,10 +23,12 @@ file(GLOB_RECURSE STACK_CHAN_SOURCES
     "stackchan/*.cc"
     "stackchan/*.cpp"
 )
-# Qubito AI Service foundation (provider-independent interface and mocks).
+# Qubito AI Service: thin adapter over XiaoZhi's existing application lifecycle.
 list(APPEND STACK_CHAN_SOURCES
     "ai_service/ai_service_factory.cpp"
+    "ai_service/ai_service_runtime.cpp"
     "ai_service/providers/mock_provider.cpp"
+    "ai_service/providers/xiaozhi_provider.cpp"
 )
 
 set(STACK_CHAN_INCLUDE_DIRS 
