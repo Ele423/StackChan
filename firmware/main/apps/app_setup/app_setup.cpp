@@ -78,7 +78,12 @@ void AppSetup::onOpen()
         },
         {
             "AI.Agent",
-            {{"General",
+            {{"AI Service",
+              [&]() {
+                  _destroy_menu = true;
+                  _worker = std::make_unique<AIServiceSettingsWorker>();
+              }},
+             {"General",
               [&]() {
                   _destroy_menu    = true;
                   _need_warm_reset = true;
