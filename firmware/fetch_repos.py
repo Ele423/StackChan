@@ -73,11 +73,12 @@ def fetch_dependencies(skip_patches=False):
         repo_path = os.path.join(script_dir, repo["path"])
         branch = repo.get("branch")
         with_submodules = repo.get("with_submodules", False)
-        patches = [] if skip_patches else repo.get("patches", [])
-        # Backward compatibility for dependency entries using the original
-        # single-patch field.
-        if not patches and repo.get("patch"):
-            patches = [repo["patch"]]
+        patches = []
+        if not skip_patches:
+            patches = repo.get("patches", [])
+            # Backward compatibility for the original single-patch field.
+            if not patches and repo.get("patch"):
+                patches = [repo["patch"]]
         clone_or_update_repo(
             repo["url"], repo_path, branch, with_submodules, patches
         )
