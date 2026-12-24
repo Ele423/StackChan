@@ -1,0 +1,27 @@
+name: Qubito B1 clean build
+on:
+  push:
+    branches: [qubito-b1-local-settings]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.1.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Clean build and inspect
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          cd firmware
+          idf.py --version
+          idf.py -B build-ci -D IDF_TARGET=esp32s3 build
+          test -s build-ci/stack-chan.bin
+          test -s build-ci/partition_table/partition-table.bin
+          test -s build-ci/bootloader/bootloader.bin
+          python -m esptool --chip esp32s3 image-info build-ci/stack-chan.bin
+          cat build-ci/flasher_args.json
