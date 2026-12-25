@@ -24,6 +24,7 @@ jobs:
             -Ifirmware/tests/nvs_settings_stubs \
             -Ifirmware/main \
             firmware/main/ai_service/ai_service_settings.cpp \
+            firmware/main/ai_service/ai_service_model_discovery.cpp \
             firmware/tests/ai_service_settings_nvs_test.cpp \
             -o /tmp/ai_service_settings_nvs_test
           /tmp/ai_service_settings_nvs_test
