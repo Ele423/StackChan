@@ -43,7 +43,22 @@ jobs:
           test -s build-ci/stack-chan.bin
           test -s build-ci/partition_table/partition-table.bin
           test -s build-ci/bootloader/bootloader.bin
+          test -s build-ci/ota_data_initial.bin
+          test -s build-ci/generated_assets.bin
           python -m esptool --chip esp32s3 image-info build-ci/stack-chan.bin
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path("build-ci")
+          args = json.loads((root / "flasher_args.json").read_text())
+          missing = [
+              name for name in args["flash_files"].values()
+              if not (root / name).is_file() or (root / name).stat().st_size == 0
+          ]
+          if missing:
+              raise SystemExit("Incomplete flash package; missing/empty: " + ", ".join(missing))
+          print("All flasher_args.json image references exist and are non-empty.")
+          PY
           cat build-ci/flasher_args.json
       - name: Publish B2 ESP32-S3 build artifact
         uses: actions/upload-artifact@v4
@@ -55,4 +70,6 @@ jobs:
             firmware/build-ci/stack-chan.bin
             firmware/build-ci/bootloader/bootloader.bin
             firmware/build-ci/partition_table/partition-table.bin
+            firmware/build-ci/ota_data_initial.bin
+            firmware/build-ci/generated_assets.bin
             firmware/build-ci/flasher_args.json
