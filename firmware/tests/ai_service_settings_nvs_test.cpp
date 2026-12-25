@@ -1,5 +1,6 @@
 #include "ai_service/ai_service_settings.h"
 #include "nvs.h"
+#include "ai_service/ai_service_model_discovery.h"
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -28,6 +29,12 @@ int open_handles(){return db.open_handles;}
 int main(){
  using namespace qubito::ai;
  QubitoAIConfig c;
+ const auto gateway_models = GetMockGatewayModels();
+ check(gateway_models.size() >= 5, "mock Gateway catalog contains multiple local and cloud models");
+ check(std::any_of(gateway_models.begin(), gateway_models.end(), [](const auto& m){return m.execution_location == "local";}), "mock catalog includes local execution models");
+ check(std::any_of(gateway_models.begin(), gateway_models.end(), [](const auto& m){return m.execution_location == "cloud";}), "mock catalog includes cloud execution models");
+ check(std::any_of(gateway_models.begin(), gateway_models.end(), [](const auto& m){return m.capabilities.realtime_audio; }), "mock catalog exposes model capability metadata");
+ check(GetMockDirectCloudModels(AIProvider::GoogleGemini).size() >= 2, "provider-specific mock catalog is available");
  check(LoadQubitoAIConfig(c),"missing namespace loads defaults");
  check(c.active_service==AIServiceType::XiaoZhi,"default service remains XiaoZhi");
  check(c.gateway.selection_mode==ModelSelectionMode::GatewayManaged,"Gateway defaults to Gateway-managed model selection");
