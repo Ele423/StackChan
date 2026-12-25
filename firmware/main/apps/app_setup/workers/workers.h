@@ -324,6 +324,7 @@ class AIServiceSettingsWorker : public WorkerBase {
 public:
     AIServiceSettingsWorker();
     ~AIServiceSettingsWorker() override;
+    static void onEvent(lv_event_t* event);
 private:
     enum class Page { Main, DirectCloud, LocalGateway };
     lv_obj_t* _panel = nullptr;
@@ -359,7 +360,6 @@ private:
     void cycleProvider();
     void cycleSelectionMode();
     void cycleModel();
-    static void onEvent(lv_event_t* event);
 };
 
 class XiaozhiPowerSavingWorker : public WorkerBase {
