@@ -1,6 +1,7 @@
 #include "ai_service/ai_service_settings.h"
 #include "nvs.h"
 #include "ai_service/ai_service_model_discovery.h"
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
