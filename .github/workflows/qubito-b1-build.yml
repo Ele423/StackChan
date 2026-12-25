@@ -5,7 +5,7 @@ on:
     branches: [qubito-b1-local-settings, qubito-b2-foundation]
   workflow_dispatch:
 concurrency:
-  group: qubito-b1-ci-${{ github.ref }}
+  group: qubito-b2-ci-${{ github.ref }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -45,7 +45,7 @@ jobs:
           test -s build-ci/bootloader/bootloader.bin
           python -m esptool --chip esp32s3 image-info build-ci/stack-chan.bin
           cat build-ci/flasher_args.json
-      - name: Publish B2 firmware validation artifact
+      - name: Publish B2 ESP32-S3 build artifact
         uses: actions/upload-artifact@v4
         with:
           name: qubito-b2-esp32s3-firmware
