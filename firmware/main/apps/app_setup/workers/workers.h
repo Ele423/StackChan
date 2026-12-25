@@ -5,6 +5,7 @@
  */
 #pragma once
 #include "common.h"
+#include "ai_service/ai_service_settings.h"
 #include <smooth_lvgl.hpp>
 #include <uitk/short_namespace.hpp>
 #include <hal/hal.h>
