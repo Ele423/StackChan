@@ -6,42 +6,15 @@
 
 namespace qubito::ai {
 
-enum class AIServiceProvider {
-    MockA,
-    MockB,
-    XiaoZhi,
-};
+enum class AIServiceType : std::uint8_t { XiaoZhi = 0, DirectCloudAI = 1, LocalAIGateway = 2 };
+enum class AIProvider : std::uint8_t { OpenAI = 0, GoogleGemini = 1, AnthropicClaude = 2, Custom = 3 };
+enum class ModelSelectionMode : std::uint8_t { GatewayManaged = 0, DeviceSelected = 1 };
 
-enum class AIServiceState {
-    Uninitialized,
-    Disconnected,
-    Connecting,
-    Connected,
-    Listening,
-    Speaking,
-    Error,
-};
-
-enum class AIServiceResult {
-    Ok,
-    NotInitialized,
-    InvalidState,
-    InvalidArgument,
-    Unsupported,
-};
-
-enum class AIServiceEventType {
-    StateChanged,
-    TextReceived,
-    AudioReceived,
-    Error,
-};
-
-enum class AudioEncoding {
-    PcmS16Le,
-    Opus,
-    Encoded,
-};
+enum class AIServiceProvider { MockA, MockB, XiaoZhi };
+enum class AIServiceState { Uninitialized, Disconnected, Connecting, Connected, Listening, Speaking, Error };
+enum class AIServiceResult { Ok, NotInitialized, InvalidState, InvalidArgument, Unsupported };
+enum class AIServiceEventType { StateChanged, TextReceived, AudioReceived, Error };
+enum class AudioEncoding { PcmS16Le, Opus, Encoded };
 
 struct AudioFrame {
     std::vector<std::uint8_t> data;
@@ -63,6 +36,18 @@ struct AIServiceCapabilities {
     bool text_input = true;
     bool text_output = true;
     bool interruption = true;
+    bool streaming = false;
+    bool speech_input = false;
+    bool speech_output = false;
+    bool realtime_audio = false;
+};
+
+struct AIModelDescriptor {
+    std::string id;
+    std::string display_name;
+    std::string provider;
+    std::string execution_location; // "local" or "cloud"
+    AIServiceCapabilities capabilities;
 };
 
 struct AIServiceEvent {
