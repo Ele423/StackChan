@@ -2,6 +2,7 @@
 #include "ai_service/ai_service_settings.h"
 #include "ai_service/ai_service_model_discovery.h"
 
+#include <algorithm>
 #include <string>
 
 using namespace setup_workers;
@@ -122,10 +123,14 @@ void AIServiceSettingsWorker::render() {
         _mode_button = make_button(_panel, mode_name(_config.gateway.selection_mode), 4, y, this); y += 36;
         if (_config.gateway.selection_mode == qubito::ai::ModelSelectionMode::DeviceSelected) {
             std::string model_label = "AI Model: ";
-            if (_models.empty()) model_label += "No sample models";
-            else {
-                const auto& model = _models.front();
-                model_label += model.display_name + " (" + model.execution_location + ")";
+            auto selected = std::find_if(_models.begin(), _models.end(), [&](const auto& item) {
+                return item.id == _config.gateway.selected_model_id;
+            });
+            if (selected == _models.end()) {
+                if (_models.empty()) model_label += "No sample models";
+                else model_label += _models.front().display_name + " (" + _models.front().execution_location + ")";
+            } else {
+                model_label += selected->display_name + " (" + selected->execution_location + ")";
             }
             _model_button = make_button(_panel, model_label.c_str(), 4, y, this); y += 36;
             _refresh_button = make_button(_panel, "Refresh Models (sample data)", 4, y, this); y += 36;
