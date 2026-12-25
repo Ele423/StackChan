@@ -11,7 +11,7 @@
 namespace {
 struct FakeNvs { bool namespace_exists=false; int open_handles=0; std::unordered_map<std::string,std::vector<std::uint8_t>> values; } db;
 int failures=0;
-void check(bool ok,const char* name){if(!ok){++failures;std::cerr<<"FAIL: "<<name<<'\\n';}else std::cout<<"PASS: "<<name<<'\\n';}
+void check(bool ok,const char* name){if(!ok){++failures;std::cerr<<"FAIL: "<<name<<'\n';}else std::cout<<"PASS: "<<name<<'\n';}
 }
 const char* esp_err_to_name(esp_err_t e){switch(e){case ESP_OK:return "ESP_OK";case ESP_ERR_NVS_NOT_FOUND:return "ESP_ERR_NVS_NOT_FOUND";case ESP_ERR_INVALID_SIZE:return "ESP_ERR_INVALID_SIZE";case ESP_ERR_INVALID_ARG:return "ESP_ERR_INVALID_ARG";default:return "ESP_FAIL";}}
 esp_err_t nvs_open(const char*,int mode,nvs_handle_t* out){if(mode==NVS_READONLY&&!db.namespace_exists)return ESP_ERR_NVS_NOT_FOUND;db.namespace_exists=true;*out=1;++db.open_handles;return ESP_OK;}
@@ -61,6 +61,6 @@ int main(){
  check(LoadQubitoAIConfig(loaded)&&loaded.gateway.gateway_url=="http://qubito.local:8080","invalid save preserves prior configuration");
  c.gateway.gateway_url="http://qubito.local:8080";c.direct_cloud.model_id=std::string("bad")+static_cast<char>(0xC3)+static_cast<char>(0xA9);
  check(!SaveQubitoAIConfig(c),"reject non-ASCII persisted model identifier");
- std::cout<<(failures==0?"All B2 configuration tests passed.\\n":"B2 configuration tests failed.\\n");
+ std::cout<<(failures==0?"All B2 configuration tests passed.\n":"B2 configuration tests failed.\n");
  return failures==0?EXIT_SUCCESS:EXIT_FAILURE;
 }
