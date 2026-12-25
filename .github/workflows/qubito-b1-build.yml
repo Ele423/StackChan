@@ -1,8 +1,8 @@
-name: Qubito B1 clean build
+name: Qubito B2 foundation build
 # NVS simulator terminator semantics verified after the first test run.
 on:
   push:
-    branches: [qubito-b1-local-settings]
+    branches: [qubito-b1-local-settings, qubito-b2-foundation]
   workflow_dispatch:
 concurrency:
   group: qubito-b1-ci-${{ github.ref }}
