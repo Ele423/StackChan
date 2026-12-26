@@ -1,0 +1,266 @@
+diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
+--- a/main/audio/audio_service.h
++++ b/main/audio/audio_service.h
+@@ -98,6 +98,20 @@
+     uint32_t timestamp = 0;
+     uint32_t playback_id = 0;
+     uint32_t media_position_ms = 0;
++    uint32_t external_route_lease = 0;
++    uint32_t external_playback_generation = 0;
++    uint32_t external_session_id = 0;
++    uint32_t external_turn_id = 0;
++    uint32_t external_sequence = 0;
++};
++
++// Processed 16 kHz mono PCM delivered by AudioService to the active provider.
++struct ExternalPcmFrame {
++    uint32_t session_id = 0;
++    uint32_t turn_id = 0;
++    uint32_t sequence = 0;
++    std::vector<int16_t> pcm;
+ };
+ 
+ struct DebugStatistics {
+@@ -142,6 +156,17 @@
+ 
+     void SetCallbacks(AudioServiceCallbacks& callbacks);
+ 
++    // An external provider must hold the exclusive route lease before using
++    // PCM capture/playback. These APIs never access the codec outside the
++    // existing AudioService input/output tasks.
++    bool AcquireExternalAudioRoute(uint32_t session_id, uint32_t& lease_id);
++    bool ReleaseExternalAudioRoute(uint32_t lease_id);
++    bool SetExternalCaptureTurn(uint32_t lease_id, uint32_t turn_id);
++    bool PopExternalCapturedPcm(uint32_t lease_id, ExternalPcmFrame& frame);
++    bool SubmitExternalPcm(uint32_t lease_id, uint32_t session_id, uint32_t turn_id,
++                           uint32_t sequence, std::vector<int16_t>&& pcm);
++    bool CancelExternalPlayback(uint32_t lease_id, uint32_t session_id, uint32_t turn_id);
++
+     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
+@@ -192,6 +217,14 @@
+     FixedQueue<AudioTask, MAX_ENCODE_TASKS_IN_QUEUE> audio_encode_queue_;
+     FixedQueue<AudioTask, MAX_PLAYBACK_TASKS_IN_QUEUE> audio_playback_queue_;
++    FixedQueue<ExternalPcmFrame, MAX_ENCODE_TASKS_IN_QUEUE> external_capture_queue_;
++    uint32_t next_external_route_lease_ = 0;
++    uint32_t external_route_lease_ = 0;
++    uint32_t external_route_session_id_ = 0;
++    uint32_t external_capture_turn_id_ = 0;
++    uint32_t external_capture_sequence_ = 0;
++    uint32_t external_playback_generation_ = 0;
++    esp_ae_rate_cvt_handle_t external_output_resampler_ = nullptr;
+     bool decode_in_flight_ = false;
+diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
+--- a/main/audio/audio_service.cc
++++ b/main/audio/audio_service.cc
+@@ -42,6 +42,9 @@
+     if (output_resampler_ != nullptr) {
+         esp_ae_rate_cvt_close(output_resampler_);
+     }
++    if (external_output_resampler_ != nullptr) {
++        esp_ae_rate_cvt_close(external_output_resampler_);
++    }
+ }
+ 
+ void AudioService::Initialize(AudioCodec* codec) {
+@@ -77,6 +80,14 @@
+         }
+     }
+ 
++    // External providers submit canonical 16 kHz mono PCM. Resampling remains
++    // inside AudioService and is performed only by its speaker task.
++    if (codec->output_sample_rate() != 16000) {
++        esp_ae_rate_cvt_cfg_t external_output_cfg =
++            RATE_CVT_CFG(16000, codec->output_sample_rate(), ESP_AUDIO_MONO);
++        auto external_ret = esp_ae_rate_cvt_open(&external_output_cfg, &external_output_resampler_);
++        if (external_output_resampler_ == nullptr) {
++            ESP_LOGE(TAG, "Failed to create external PCM output resampler, error code: %d",
++                     external_ret);
++        }
++    }
++
+ #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
+@@ -87,7 +98,25 @@
+     audio_engine_ = std::make_unique<LiteAudioEngine>();
+ #endif
+     audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
++        // The AFE output callback runs on the existing audio path. Keep it
++        // bounded and nonblocking: Direct Cloud AI receives processed PCM
++        // instead of also feeding XiaoZhi's Opus uplink.
++        std::unique_lock<std::mutex> lock(audio_queue_mutex_);
++        if (external_route_lease_ != 0) {
++            ExternalPcmFrame frame;
++            frame.session_id = external_route_session_id_;
++            frame.turn_id = external_capture_turn_id_;
++            frame.sequence = ++external_capture_sequence_;
++            frame.pcm = std::move(data);
++            if (external_capture_queue_.full()) {
++                external_capture_queue_.pop_front();
++            }
++            external_capture_queue_.push_back(std::move(frame));
++            audio_queue_cv_.notify_all();
++            return;
++        }
++        lock.unlock();
+         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
+     });
+@@ -348,7 +377,27 @@
+             callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
+         }
+ 
+-        codec_->OutputData(task.pcm);
++        bool should_output = true;
++        if (task.external_route_lease != 0) {
++            std::lock_guard<std::mutex> route_lock(audio_queue_mutex_);
++            should_output = task.external_route_lease == external_route_lease_ &&
++                            task.external_playback_generation == external_playback_generation_;
++        }
++        if (should_output) {
++            if (task.external_route_lease != 0 && external_output_resampler_ != nullptr) {
++                uint32_t output_samples = 0;
++                esp_ae_rate_cvt_get_max_out_sample_num(
++                    external_output_resampler_, task.pcm.size(), &output_samples);
++                std::vector<int16_t> resampled(output_samples);
++                uint32_t actual_output = output_samples;
++                auto cvt_result = esp_ae_rate_cvt_process(
++                    external_output_resampler_, (esp_ae_sample_t)task.pcm.data(),
++                    task.pcm.size(), (esp_ae_sample_t)resampled.data(), &actual_output);
++                if (cvt_result == ESP_AE_ERR_OK) {
++                    resampled.resize(actual_output);
++                    codec_->OutputData(resampled);
++                } else {
++                    ESP_LOGE(TAG, "Failed to resample external PCM, error code: %d", cvt_result);
++                }
++            } else if (task.external_route_lease == 0 ||
++                       codec_->output_sample_rate() == 16000) {
++                codec_->OutputData(task.pcm);
++            } else {
++                ESP_LOGE(TAG, "External PCM output resampler is unavailable");
++            }
++        }
+ 
+         /* Update the last output time */
+         last_output_time_ = std::chrono::steady_clock::now();
+@@ -762,6 +811,112 @@
+ 
+ void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) { callbacks_ = callbacks; }
+ 
++bool AudioService::AcquireExternalAudioRoute(uint32_t session_id, uint32_t& lease_id) {
++    lease_id = 0;
++    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
++    const auto active_bits = xEventGroupGetBits(event_group_) &
++                             (AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING);
++    if (external_route_lease_ != 0 || active_bits != 0 ||
++        !audio_encode_queue_.empty() || !audio_decode_queue_.empty() ||
++        !audio_playback_queue_.empty() || output_in_flight_ || decode_in_flight_) {
++        return false;
++    }
++
++    ++next_external_route_lease_;
++    if (next_external_route_lease_ == 0) {
++        ++next_external_route_lease_;
++    }
++    external_route_lease_ = next_external_route_lease_;
++    external_route_session_id_ = session_id;
++    external_capture_turn_id_ = 0;
++    external_capture_sequence_ = 0;
++    ++external_playback_generation_;
++    external_capture_queue_.clear();
++    lease_id = external_route_lease_;
++    return true;
++}
++
++bool AudioService::ReleaseExternalAudioRoute(uint32_t lease_id) {
++    {
++        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
++        if (lease_id == 0 || lease_id != external_route_lease_) {
++            return false;
++        }
++    }
++
++    // Stop AFE delivery while the lease is still active, so no final capture
++    // frame can leak into XiaoZhi's Opus queue during route teardown.
++    EnableVoiceProcessing(false);
++
++    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
++    if (lease_id != external_route_lease_) {
++        return false;
++    }
++    ++external_playback_generation_;
++    audio_playback_queue_.clear();
++    external_capture_queue_.clear();
++    audio_queue_cv_.notify_all();
++    audio_queue_cv_.wait(lock, [this]() { return !output_in_flight_; });
++    external_route_lease_ = 0;
++    external_route_session_id_ = 0;
++    external_capture_turn_id_ = 0;
++    return true;
++}
++
++bool AudioService::SetExternalCaptureTurn(uint32_t lease_id, uint32_t turn_id) {
++    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
++    if (lease_id == 0 || lease_id != external_route_lease_) {
++        return false;
++    }
++    external_capture_turn_id_ = turn_id;
++    return true;
++}
++
++bool AudioService::PopExternalCapturedPcm(uint32_t lease_id, ExternalPcmFrame& frame) {
++    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
++    if (lease_id == 0 || lease_id != external_route_lease_ ||
++        external_capture_queue_.empty()) {
++        return false;
++    }
++    frame = std::move(external_capture_queue_.front());
++    external_capture_queue_.pop_front();
++    return true;
++}
++
++bool AudioService::SubmitExternalPcm(uint32_t lease_id, uint32_t session_id,
++                                     uint32_t turn_id, uint32_t sequence,
++                                     std::vector<int16_t>&& pcm) {
++    // Canonical provider playback is 16 kHz, mono, signed PCM16. Bound each
++    // submission to 120 ms so a caller cannot enqueue unbounded audio.
++    if (pcm.empty() || pcm.size() > 1920) {
++        return false;
++    }
++
++    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
++    if (lease_id == 0 || lease_id != external_route_lease_ ||
++        session_id != external_route_session_id_ ||
++        audio_playback_queue_.full()) {
++        return false;
++    }
++
++    AudioTask task;
++    task.type = kAudioTaskTypeDecodeToPlaybackQueue;
++    task.pcm = std::move(pcm);
++    task.external_route_lease = lease_id;
++    task.external_playback_generation = external_playback_generation_;
++    task.external_session_id = session_id;
++    task.external_turn_id = turn_id;
++    task.external_sequence = sequence;
++    playback_drained_notified_ = false;
++    audio_playback_queue_.push_back(std::move(task));
++    audio_queue_cv_.notify_all();
++    return true;
++}
++
++bool AudioService::CancelExternalPlayback(uint32_t lease_id, uint32_t session_id,
++                                          uint32_t turn_id) {
++    (void)turn_id;  // The external route is exclusive; cancellation drains its queued turn.
++    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
++    if (lease_id == 0 || lease_id != external_route_lease_ ||
++        session_id != external_route_session_id_) {
++        return false;
++    }
++    ++external_playback_generation_;
++    audio_playback_queue_.clear();
++    audio_queue_cv_.notify_all();
++    // If a codec write has already started it is the in-flight boundary;
++    // return only after that write completes and all queued frames are stale.
++    audio_queue_cv_.wait(lock, [this]() { return !output_in_flight_; });
++    return true;
++}
++
+ void AudioService::PlaySound(const std::string_view& ogg) {
