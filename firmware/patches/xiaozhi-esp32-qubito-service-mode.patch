@@ -13,10 +13,10 @@ diff --git a/main/application.h b/main/application.h
 diff --git a/main/application.cc b/main/application.cc
 --- a/main/application.cc
 +++ b/main/application.cc
-@@ -290,3 +290,14 @@
+@@ -290,4 +290,15 @@
      ESP_LOGI(TAG, "Network connected");
      auto state = GetDeviceState();
-+
+ 
 +    if (external_service_mode_) {
 +        if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
 +            SetDeviceState(kDeviceStateIdle);
@@ -26,5 +26,5 @@ diff --git a/main/application.cc b/main/application.cc
 +        ESP_LOGI(TAG, "External AI service selected; skipping XiaoZhi activation");
 +        return;
 +    }
- 
++
      if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
