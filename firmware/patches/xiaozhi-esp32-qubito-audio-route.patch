@@ -298,13 +298,20 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
          bool notify_drained = false;
          lock.lock();
  #if CONFIG_USE_SERVER_AEC
-@@ -466,6 +569,7 @@
+@@ -466,5 +569,6 @@
          /* Encode the audio to send queue */
          if (!audio_encode_queue_.empty()) {
              auto task = std::move(audio_encode_queue_.front());
              audio_encode_queue_.pop_front();
 +            encode_in_flight_ = true;
              audio_queue_cv_.notify_all();
+@@ -525,4 +629,6 @@
+             }
+             lock.lock();
++            encode_in_flight_ = false;
++            audio_queue_cv_.notify_all();
+         }
+     }
 @@ -574,6 +680,9 @@
      uint32_t dropped_total = 0;
      {
@@ -315,13 +322,6 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
 +        }
  
          /* If the task is to send queue, we need to set the timestamp */
-@@ -525,6 +629,8 @@
-             }
-             lock.lock();
-+            encode_in_flight_ = false;
-+            audio_queue_cv_.notify_all();
-         }
-     }
 @@ -608,6 +717,9 @@
  
  bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait) {
