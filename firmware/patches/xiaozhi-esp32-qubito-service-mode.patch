@@ -28,7 +28,7 @@ diff --git a/main/application.cc b/main/application.cc
 +    }
 +
      if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
-@@ -1019,2 +1030,4 @@
+@@ -1019,2 +1029,4 @@
              audio_service_.EnableVoiceProcessing(false);
 -            audio_service_.EnableWakeWordDetection(true);
 +            if (!external_service_mode_) {
