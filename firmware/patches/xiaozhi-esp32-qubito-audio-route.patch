@@ -343,14 +343,14 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
  void AudioService::EnableAudioTesting(bool enable) {
 +    std::lock_guard<std::mutex> route_control_lock(external_route_control_mutex_);
      ESP_LOGI(TAG, "%s audio testing", enable ? "Enabling" : "Disabling");
-     if (enable) {
++    {
 +        std::lock_guard<std::mutex> route_lock(audio_queue_mutex_);
 +        if (external_route_lease_ != 0) {
-+            ESP_LOGW(TAG, "Cannot enable audio testing while an external route is leased");
++            ESP_LOGW(TAG, "Cannot change audio testing while an external route is leased");
 +            return;
 +        }
 +    }
-+    if (enable) {
+     if (enable) {
          xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
 @@ -761,7 +870,141 @@
  
@@ -500,3 +500,13 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
 -    return audio_encode_queue_.empty() && IsPlaybackDrainedLocked() && audio_testing_queue_.empty();
 +    return external_route_lease_ == 0 && external_capture_queue_.empty() &&
 +           audio_encode_queue_.empty() && IsPlaybackDrainedLocked() && audio_testing_queue_.empty();
+@@ -805,6 +1083,10 @@
+ void AudioService::ResetDecoder() {
+     bool notify_drained = false;
+     {
+         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
++        if (external_route_lease_ != 0) {
++            ESP_LOGW(TAG, "Ignoring XiaoZhi decoder reset while an external route is leased");
++            return;
++        }
+         ++playback_generation_;
