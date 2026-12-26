@@ -21,7 +21,8 @@
         "patches": [
             "patches/xiaozhi-esp32-stackchan-baseline.patch",
             "patches/xiaozhi-esp32.patch",
-            "patches/xiaozhi-esp32-qubito-service-mode.patch"
+            "patches/xiaozhi-esp32-qubito-service-mode.patch",
+            "patches/xiaozhi-esp32-qubito-audio-route.patch"
         ]
     },
     {
