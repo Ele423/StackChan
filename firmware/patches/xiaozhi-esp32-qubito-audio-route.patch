@@ -67,7 +67,7 @@ diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
  
      // Encoder/Decoder state
      int encoder_sample_rate_ = 16000;
-@@ -190,6 +216,15 @@
+@@ -190,6 +216,16 @@
          audio_testing_queue_;
      FixedQueue<AudioTask, MAX_ENCODE_TASKS_IN_QUEUE> audio_encode_queue_;
      FixedQueue<AudioTask, MAX_PLAYBACK_TASKS_IN_QUEUE> audio_playback_queue_;
@@ -80,6 +80,7 @@ diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
 +    uint32_t external_playback_generation_ = 0;
 +    uint32_t external_cancelled_turn_id_ = 0;
 +    bool external_cancel_all_ = false;
++    bool encode_in_flight_ = false;
      bool decode_in_flight_ = false;
      bool output_in_flight_ = false;
      bool playback_drained_notified_ = true;
@@ -297,7 +298,14 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
          bool notify_drained = false;
          lock.lock();
  #if CONFIG_USE_SERVER_AEC
-@@ -574,6 +677,9 @@
+@@ -466,6 +569,7 @@
+         /* Encode the audio to send queue */
+         if (!audio_encode_queue_.empty()) {
+             auto task = std::move(audio_encode_queue_.front());
+             audio_encode_queue_.pop_front();
++            encode_in_flight_ = true;
+             audio_queue_cv_.notify_all();
+@@ -574,6 +680,9 @@
      uint32_t dropped_total = 0;
      {
          /* Push the task to the encode queue */
@@ -307,7 +315,14 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
 +        }
  
          /* If the task is to send queue, we need to set the timestamp */
-@@ -608,6 +714,9 @@
+@@ -525,6 +629,8 @@
+             }
+             lock.lock();
++            encode_in_flight_ = false;
++            audio_queue_cv_.notify_all();
+         }
+     }
+@@ -608,6 +716,9 @@
  
  bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait) {
      std::unique_lock<std::mutex> lock(audio_queue_mutex_);
@@ -380,7 +395,7 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
 +        external_route_lease_ != 0 || !audio_encode_queue_.empty() ||
 +        !audio_decode_queue_.empty() || !audio_playback_queue_.empty() ||
 +        !audio_send_queue_.empty() || !audio_testing_queue_.empty() ||
-+        decode_in_flight_ || output_in_flight_) {
++        encode_in_flight_ || decode_in_flight_ || output_in_flight_) {
 +        return false;
 +    }
 +
