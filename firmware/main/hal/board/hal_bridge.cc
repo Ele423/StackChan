@@ -12,6 +12,8 @@
 #include <nvs_flash.h>
 #include <driver/gpio.h>
 #include <esp_event.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <application.h>
 #include <board.h>
 #include <display.h>
@@ -112,6 +114,19 @@ void xiaozhi_board_init()
 
 void start_xiaozhi_app()
 {
+    qubito::ai::QubitoAIConfig selection;
+    if (!qubito::ai::LoadQubitoAIConfig(selection)) {
+        ESP_LOGE(_tag, "Cannot load Qubito AI configuration; AI startup blocked");
+        // Fail closed: do not initialize XiaoZhi or start an audio owner.
+        for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    const auto preflight = qubito::ai::CheckConfiguredAIService(selection);
+    if (preflight != qubito::ai::AIServiceResult::Ok) {
+        ESP_LOGE(_tag, "Selected AI service %d unavailable (result %d); AI startup blocked",
+                 static_cast<int>(selection.active_service), static_cast<int>(preflight));
+        for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    ESP_LOGI(_tag, "Starting saved AI service: XiaoZhi");
     set_xiaozhi_mode(true);
 
     // Initialize and run the application
@@ -121,7 +136,7 @@ void start_xiaozhi_app()
     // Attach the Qubito adapter after XiaoZhi initializes. The adapter observes
     // this Application and never starts a second protocol/audio lifecycle.
     const auto service_result = qubito::ai::StartConfiguredAIService(
-        [](const qubito::ai::AIServiceEvent& event) {
+        selection, [](const qubito::ai::AIServiceEvent& event) {
             if (event.type == qubito::ai::AIServiceEventType::StateChanged) {
                 ESP_LOGI(_tag, "Qubito AI Service state: %d",
                          static_cast<int>(event.state));
@@ -130,6 +145,8 @@ void start_xiaozhi_app()
     if (service_result != qubito::ai::AIServiceResult::Ok) {
         ESP_LOGE(_tag, "Failed to attach Qubito AI Service: %d",
                  static_cast<int>(service_result));
+        // Do not continue with an unbound runtime or substitute a mock.
+        for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
     }
 
     app.Run();  // This function runs the main event loop and never returns
