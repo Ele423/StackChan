@@ -6,6 +6,7 @@
 #include "hal_bridge.h"
 #include "stackchan_display.h"
 #include "ai_service/ai_service_runtime.h"
+#include "ai_service/ai_service_settings.h"
 #include <esp_log.h>
 #include <esp_err.h>
 #include <nvs.h>
@@ -114,12 +115,21 @@ void start_xiaozhi_app()
 {
     set_xiaozhi_mode(true);
 
-    // Initialize and run the application
+    // Initialize and run the existing application. The persisted service
+    // choice determines whether XiaoZhi's protocol activation is enabled.
     auto& app = Application::GetInstance();
+    qubito::ai::QubitoAIConfig ai_config;
+    const bool config_loaded = qubito::ai::LoadQubitoAIConfig(ai_config);
+    const bool xiaozhi_selected =
+        config_loaded && ai_config.active_service == qubito::ai::AIServiceType::XiaoZhi;
+    app.SetExternalServiceMode(!xiaozhi_selected);
+    if (!config_loaded) {
+        ESP_LOGE(_tag, "Could not load Qubito AI Service selection; XiaoZhi protocol disabled");
+    }
     app.Initialize();
 
-    // Attach the Qubito adapter after XiaoZhi initializes. The adapter observes
-    // this Application and never starts a second protocol/audio lifecycle.
+    // Attach the Qubito adapter after Application initializes. It observes the
+    // existing Application and never creates a second audio/application loop.
     const auto service_result = qubito::ai::StartConfiguredAIService(
         [](const qubito::ai::AIServiceEvent& event) {
             if (event.type == qubito::ai::AIServiceEventType::StateChanged) {
@@ -128,7 +138,7 @@ void start_xiaozhi_app()
             }
         });
     if (service_result != qubito::ai::AIServiceResult::Ok) {
-        ESP_LOGE(_tag, "Failed to attach Qubito AI Service: %d",
+        ESP_LOGE(_tag, "Qubito AI Service is not available for the selected mode: %d",
                  static_cast<int>(service_result));
     }
 
