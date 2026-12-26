@@ -52,11 +52,11 @@ This is an initial planning snapshot based on the existing C0 architecture/desig
 | Direct Cloud AI service selection/runtime boundary | C0 foundation exists | C1 must deliver a working provider behind this path |
 | Local AI Gateway selection boundary | Reserved, not implemented | Keep deferred to Phase D |
 | Provider-independent voice architecture | Designed in C0 / C0.1 | Preserve accepted session, capability, mode, and audio ownership contracts |
-| Gemini desktop feasibility | Real desktop audio exchange demonstrated in C0.2 | Desktop evidence does not establish CoreS3/device readiness |
-| Gemini CoreS3 transport/security | Not established by the C0.2 record reviewed for this plan | Resolve WSS/TLS, device authentication, token lifecycle, and resource measurements |
-| Gemini Direct Cloud AI firmware integration | Not yet established as complete | C1 delivery requirement |
-| Gemini device voice acceptance | Not yet established as complete | C1 must reconcile existing test evidence and close applicable gaps |
-| PIVF | Not yet formalized | C1 deliverable, derived from C0.x |
+| Gemini desktop/API feasibility | T01–T13 passed at desktop scope; T14 and T15.1 partial; T15.2 direct multi-turn voice demonstrated and user-accepted; T16 accepted by reuse of T15.2 evidence | Preserve evidence and limitations; see C1 entry evidence review |
+| Gemini CoreS3 transport/security | Not tested in reviewed C0.2 ledger (T26–T28, T33–T34); device enrollment remains open | Resolve WSS/TLS, device authentication, token lifecycle, and resource measurements |
+| Gemini Direct Cloud AI firmware integration | Not yet demonstrated on Qubito hardware; AudioService/device tests T29–T32 remain untested | C1 delivery requirement |
+| Gemini device voice acceptance | Not established; T35–T39 integration/regression tests not tested in C0.2; T17 interruption remains in progress | C1 must close applicable desktop and device acceptance gaps |
+| PIVF | Not yet formalized; C0.x evidence is now reconciled in the C1 entry review | C1 deliverable, derived from actual C0.x work |
 | OpenAI provider | Not started | C2 |
 | Third provider | Not selected | Select through C3 qualification |
 | Qubito Gateway | Deferred | Phase D |
@@ -64,6 +64,19 @@ This is an initial planning snapshot based on the existing C0 architecture/desig
 ### Evidence reconciliation note
 
 C0.x work spans multiple documents, branches, scripts, and later experiments. Before using any test result as a C1 acceptance result, reconcile it against the original test output, environment, code version, and the relevant acceptance criterion. Preserve the original result and date. Do not downgrade or upgrade a result based on memory or a related test alone.
+
+
+### C1 entry evidence review
+
+The detailed reconciliation is recorded in [C1-entry-C0x-evidence-review.md](C1-entry-C0x-evidence-review.md). Key distinctions for the current snapshot:
+- T01–T13 are passed at desktop/API scope.
+- T14 and T15.1 are partial; their demonstrated portions and remaining gaps are preserved.
+- T15.2 demonstrated direct real-time multi-turn conversation in the later user-accepted run; T16 is accepted by reuse of that evidence, not a separate run. Echo/false-turn behavior and unsolicited post-turn output during silence remain known issues.
+- T17 is in progress; syntax checks and harness changes do not establish successful barge-in.
+- T18–T20 are not tested; T21 is partial; T22–T24 are not tested; T25 remains an open API/model decision.
+- T26–T39 remain not tested in the reviewed C0.2 hardware/integration ledger.
+
+C1 may begin PIVF development. The working Gemini Direct Cloud AI device outcome remains unproven until the CoreS3, security, AudioService, hardware, and regression gates pass.
 
 ## 5. Architecture status review cadence
 
