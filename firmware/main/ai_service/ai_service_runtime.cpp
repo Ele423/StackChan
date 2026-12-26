@@ -18,19 +18,39 @@ std::unique_ptr<AIService>& active_service() {
 }
 }
 
-AIServiceResult StartConfiguredAIService(AIService::EventCallback callback) {
+AIServiceResult CheckConfiguredAIService(const QubitoAIConfig& config) {
+    if (config.schema_version != kQubitoAIConfigSchemaVersion) {
+        return AIServiceResult::InvalidArgument;
+    }
+    switch (config.active_service) {
+        case AIServiceType::XiaoZhi:
+            return AIServiceResult::Ok;
+        case AIServiceType::DirectCloudAI:
+        case AIServiceType::LocalAIGateway:
+            return AIServiceResult::Unsupported;
+    }
+    return AIServiceResult::InvalidArgument;
+}
+
+AIServiceResult StartConfiguredAIService(const QubitoAIConfig& selection,
+                                        AIService::EventCallback callback) {
+    const auto checked = CheckConfiguredAIService(selection);
+    if (checked != AIServiceResult::Ok) {
+        return checked;
+    }
     auto& service = active_service();
     if (service) {
         return AIServiceResult::InvalidState;
     }
 
-    service = CreateConfiguredAIService();
+    // Runtime selection must never use the compile-time mock factory.
+    service = CreateAIService(AIServiceProvider::XiaoZhi);
     if (!service) {
         return AIServiceResult::InvalidArgument;
     }
 
     AIServiceConfig config;
-    config.provider = GetConfiguredAIServiceProvider();
+    config.provider = AIServiceProvider::XiaoZhi;
 
     const auto initialized = service->initialize(config, std::move(callback));
     if (initialized != AIServiceResult::Ok) {
