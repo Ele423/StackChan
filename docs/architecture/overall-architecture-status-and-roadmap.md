@@ -56,7 +56,7 @@ This is an initial planning snapshot based on the existing C0 architecture/desig
 | Gemini CoreS3 transport/security | Not tested in reviewed C0.2 ledger (T26–T28, T33–T34); device enrollment remains open | Resolve WSS/TLS, device authentication, token lifecycle, and resource measurements |
 | Gemini Direct Cloud AI firmware integration | Not yet demonstrated on Qubito hardware; AudioService/device tests T29–T32 remain untested | C1 delivery requirement |
 | Gemini device voice acceptance | Not established; T35–T39 integration/regression tests not tested in C0.2; T17 interruption remains in progress | C1 must close applicable desktop and device acceptance gaps |
-| PIVF | Not yet formalized; C0.x evidence is now reconciled in the C1 entry review | C1 deliverable, derived from actual C0.x work |
+| PIVF | v1.0 workflow and test catalogue drafted; provider work-package template created | Review against C0/C0.1 and execute through Gemini package; multi-provider reusability is not yet proven |
 | OpenAI provider | Not started | C2 |
 | Third provider | Not selected | Select through C3 qualification |
 | Qubito Gateway | Deferred | Phase D |
@@ -76,7 +76,7 @@ The detailed reconciliation is recorded in [C1-entry-C0x-evidence-review.md](C1-
 - T18–T20 are not tested; T21 is partial; T22–T24 are not tested; T25 remains an open API/model decision.
 - T26–T39 remain not tested in the reviewed C0.2 hardware/integration ledger.
 
-C1 may begin PIVF development. The working Gemini Direct Cloud AI device outcome remains unproven until the CoreS3, security, AudioService, hardware, and regression gates pass.
+C1 entry review is complete and PIVF v1.0 is now drafted. See [PIVF-v1.0.md](PIVF-v1.0.md) and [provider-work-package-template.md](provider-work-package-template.md). The framework remains a C1 working baseline pending review and execution against the Gemini provider package; reuse across providers will be demonstrated only in C2/C3. The working Gemini Direct Cloud AI device outcome remains unproven until the CoreS3, security, AudioService, hardware, and regression gates pass.
 
 ## 5. Architecture status review cadence
 
