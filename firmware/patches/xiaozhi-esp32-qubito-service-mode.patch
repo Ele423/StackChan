@@ -1,19 +1,28 @@
 diff --git a/main/application.h b/main/application.h
 --- a/main/application.h
 +++ b/main/application.h
-@@ -62,1 +62,5 @@
+@@ -61,6 +61,9 @@
+      */
      void Initialize();
-+
-+    // Keep the shared Application/audio/display lifecycle, but skip XiaoZhi
-+    // protocol activation when another AI service is selected.
+ 
++    // Keep the shared Application lifecycle without starting XiaoZhi protocol audio.
 +    void SetExternalServiceMode(bool enabled) { external_service_mode_ = enabled; }
-@@ -151,1 +155,2 @@
++
+     /**
+      * Run the main event loop
+      * This function runs in the main task and never returns.
+@@ -149,6 +152,7 @@
+     bool has_server_time_ = false;
+     bool aborted_ = false;
      bool assets_version_checked_ = false;
 +    bool external_service_mode_ = false;
+     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
+     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+     int clock_ticks_ = 0;
 diff --git a/main/application.cc b/main/application.cc
 --- a/main/application.cc
 +++ b/main/application.cc
-@@ -290,4 +290,14 @@
+@@ -290,6 +290,16 @@
      ESP_LOGI(TAG, "Network connected");
      auto state = GetDeviceState();
  
@@ -28,9 +37,16 @@ diff --git a/main/application.cc b/main/application.cc
 +    }
 +
      if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
-@@ -1019,2 +1029,4 @@
+         // Network is ready, start activation
+         SetDeviceState(kDeviceStateActivating);
+@@ -1017,7 +1027,9 @@
+                     "neutral");  // Then set emotion (wechat mode checks child count)
+             }
              audio_service_.EnableVoiceProcessing(false);
--            audio_service_.EnableWakeWordDetection(true);
 +            if (!external_service_mode_) {
 +                audio_service_.EnableWakeWordDetection(true);
 +            }
+-            audio_service_.EnableWakeWordDetection(true);
+             break;
+         case kDeviceStateConnecting:
+             display->SetStatus(Lang::Strings::CONNECTING);
