@@ -500,7 +500,7 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
 -    return audio_encode_queue_.empty() && IsPlaybackDrainedLocked() && audio_testing_queue_.empty();
 +    return external_route_lease_ == 0 && external_capture_queue_.empty() &&
 +           audio_encode_queue_.empty() && IsPlaybackDrainedLocked() && audio_testing_queue_.empty();
-@@ -805,6 +1083,10 @@
+@@ -805,5 +1083,9 @@
  void AudioService::ResetDecoder() {
      bool notify_drained = false;
      {
