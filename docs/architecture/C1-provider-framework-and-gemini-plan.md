@@ -23,7 +23,9 @@ C1 is not a restart of C0.x, and it is not documentation-only. Existing valid im
 
 ## 1A. C1 entry evidence baseline
 
-The authoritative pre-PIVF reconciliation is `C1-entry-C0x-evidence-review.md`. Use it as the starting evidence inventory when drafting PIVF. It distinguishes desktop/API results, partial desktop streaming/VAD results, direct multi-turn voice evidence, unresolved behavior anomalies, open API/security decisions, and untested CoreS3/device integration. Do not repeat completed tests merely to populate the framework; map existing evidence to PIVF and test only identified gaps or invalidated results.
+The authoritative pre-PIVF reconciliation is `C1-entry-C0x-evidence-review.md`. It distinguishes desktop/API results, partial desktop streaming/VAD results, direct multi-turn voice evidence, unresolved behavior anomalies, open API/security decisions, and untested CoreS3/device integration. Do not repeat completed tests merely to populate the framework; map existing evidence to PIVF and test only identified gaps or invalidated results.
+
+The PIVF v1.0 framework is now drafted in [`PIVF-v1.0.md`](PIVF-v1.0.md), with the reusable provider package in [`provider-work-package-template.md`](provider-work-package-template.md). These documents define the workflow, capability model, evidence levels, test catalogue, result vocabulary, retest policy, and C0.x evidence mapping. The framework is a C1 working baseline; its reusability remains to be demonstrated by later provider applications in C2/C3.
 
 ## 2. Relationship to the overall roadmap
 
