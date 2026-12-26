@@ -33,7 +33,18 @@ jobs:
         working-directory: firmware
         shell: bash
         run: |
-          python3 fetch_repos.py
+          python3 fetch_repos.py --skip-patches
+          for patch in \
+            patches/xiaozhi-esp32-stackchan-baseline.patch \
+            patches/xiaozhi-esp32.patch \
+            patches/xiaozhi-esp32-qubito-service-mode.patch \
+            patches/xiaozhi-esp32-qubito-audio-route.patch; do
+            echo "::group::Apply and validate $patch"
+            git -C xiaozhi-esp32 apply --check "$GITHUB_WORKSPACE/firmware/$patch"
+            git -C xiaozhi-esp32 apply "$GITHUB_WORKSPACE/firmware/$patch"
+            echo "Applied $patch"
+            echo "::endgroup::"
+          done
           test -f xiaozhi-esp32/main/audio/audio_service.h
           test -f xiaozhi-esp32/main/audio/audio_service.cc
           git -C xiaozhi-esp32 diff --check
