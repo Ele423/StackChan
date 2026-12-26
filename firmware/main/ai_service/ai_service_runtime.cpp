@@ -1,6 +1,7 @@
 #include "ai_service_runtime.h"
 
 #include "ai_service_factory.h"
+#include "ai_service_settings.h"
 
 #include <memory>
 #include <utility>
@@ -24,13 +25,25 @@ AIServiceResult StartConfiguredAIService(AIService::EventCallback callback) {
         return AIServiceResult::InvalidState;
     }
 
-    service = CreateConfiguredAIService();
+    QubitoAIConfig selected;
+    if (!LoadQubitoAIConfig(selected)) {
+        return AIServiceResult::InvalidState;
+    }
+
+    // Runtime selection is driven by the persisted user choice, not build-time
+    // provider macros. Direct Cloud AI and Local AI Gateway are intentionally
+    // fail-closed until their provider/gateway implementations are integrated.
+    if (selected.active_service != AIServiceType::XiaoZhi) {
+        return AIServiceResult::Unsupported;
+    }
+
+    service = CreateAIService(AIServiceProvider::XiaoZhi);
     if (!service) {
-        return AIServiceResult::InvalidArgument;
+        return AIServiceResult::Unsupported;
     }
 
     AIServiceConfig config;
-    config.provider = GetConfiguredAIServiceProvider();
+    config.provider = AIServiceProvider::XiaoZhi;
 
     const auto initialized = service->initialize(config, std::move(callback));
     if (initialized != AIServiceResult::Ok) {
