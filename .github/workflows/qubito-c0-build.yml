@@ -1,0 +1,75 @@
+name: Qubito C0 direct cloud build
+# NVS simulator terminator semantics verified after the first test run.
+on:
+  push:
+    branches: [qubito-c0-direct-cloud]
+  workflow_dispatch:
+concurrency:
+  group: qubito-c0-ci-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.1.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Run host-side NVS settings tests
+        shell: bash
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror \
+            -Ifirmware/tests/nvs_settings_stubs \
+            -Ifirmware/main \
+            firmware/main/ai_service/ai_service_settings.cpp \
+            firmware/main/ai_service/ai_service_model_discovery.cpp \
+            firmware/tests/ai_service_settings_nvs_test.cpp \
+            -o /tmp/ai_service_settings_nvs_test
+          /tmp/ai_service_settings_nvs_test
+      - name: Fetch pinned firmware dependencies
+        shell: bash
+        run: |
+          cd firmware
+          python3 fetch_repos.py
+      - name: Clean build and inspect
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          cd firmware
+          idf.py --version
+          idf.py -B build-ci -D IDF_TARGET=esp32s3 build
+          test -s build-ci/stack-chan.bin
+          test -s build-ci/partition_table/partition-table.bin
+          test -s build-ci/bootloader/bootloader.bin
+          test -s build-ci/ota_data_initial.bin
+          test -s build-ci/generated_assets.bin
+          python -m esptool --chip esp32s3 image-info build-ci/stack-chan.bin
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path("build-ci")
+          args = json.loads((root / "flasher_args.json").read_text())
+          missing = [
+              name for name in args["flash_files"].values()
+              if not (root / name).is_file() or (root / name).stat().st_size == 0
+          ]
+          if missing:
+              raise SystemExit("Incomplete flash package; missing/empty: " + ", ".join(missing))
+          print("All flasher_args.json image references exist and are non-empty.")
+          PY
+          cat build-ci/flasher_args.json
+      - name: Publish C0 ESP32-S3 build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qubito-c0-esp32s3-firmware
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            firmware/build-ci/stack-chan.bin
+            firmware/build-ci/bootloader/bootloader.bin
+            firmware/build-ci/partition_table/partition-table.bin
+            firmware/build-ci/ota_data_initial.bin
+            firmware/build-ci/generated_assets.bin
+            firmware/build-ci/flasher_args.json
