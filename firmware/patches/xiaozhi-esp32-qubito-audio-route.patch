@@ -307,15 +307,22 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
      const uint32_t generation = playback_generation_;
      if (audio_decode_queue_.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
          if (wait) {
-@@ -659,6 +765,7 @@
+@@ -659,6 +765,14 @@
  }
  
  void AudioService::EnableWakeWordDetection(bool enable) {
 +    std::lock_guard<std::mutex> route_control_lock(external_route_control_mutex_);
      ESP_LOGD(TAG, "%s wake word detection", enable ? "Enabling" : "Disabling");
      if (enable) {
++        std::lock_guard<std::mutex> route_lock(audio_queue_mutex_);
++        if (external_route_lease_ != 0) {
++            ESP_LOGW(TAG, "Cannot enable wake-word detection while an external route is leased");
++            return;
++        }
++    }
++    if (enable) {
          if (!InitializeAudioEngine()) {
-@@ -707,6 +814,7 @@
+@@ -707,6 +822,14 @@
  }
  
  void AudioService::EnableVoiceProcessing(bool enable) {
@@ -323,13 +330,27 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
      ESP_LOGD(TAG, "%s voice processing", enable ? "Enabling" : "Disabling");
  
      if (enable) {
-@@ -732,6 +840,7 @@
++        std::lock_guard<std::mutex> route_lock(audio_queue_mutex_);
++        if (external_route_lease_ != 0) {
++            ESP_LOGW(TAG, "Cannot enable voice processing while an external route is leased");
++            return;
++        }
++    }
++    if (enable) {
+@@ -732,6 +856,14 @@
  }
  
  void AudioService::EnableAudioTesting(bool enable) {
 +    std::lock_guard<std::mutex> route_control_lock(external_route_control_mutex_);
      ESP_LOGI(TAG, "%s audio testing", enable ? "Enabling" : "Disabling");
      if (enable) {
++        std::lock_guard<std::mutex> route_lock(audio_queue_mutex_);
++        if (external_route_lease_ != 0) {
++            ESP_LOGW(TAG, "Cannot enable audio testing while an external route is leased");
++            return;
++        }
++    }
++    if (enable) {
          xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
 @@ -761,7 +870,141 @@
  
@@ -473,3 +494,9 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
      if (!codec_->output_enabled()) {
          esp_timer_stop(audio_power_timer_);
          esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
+@@ -788,3 +1062,4 @@
+ bool AudioService::IsIdle() {
+     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+-    return audio_encode_queue_.empty() && IsPlaybackDrainedLocked() && audio_testing_queue_.empty();
++    return external_route_lease_ == 0 && external_capture_queue_.empty() &&
++           audio_encode_queue_.empty() && IsPlaybackDrainedLocked() && audio_testing_queue_.empty();
