@@ -322,7 +322,7 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
 +    }
 +    if (enable) {
          if (!InitializeAudioEngine()) {
-@@ -707,6 +822,14 @@
+@@ -707,6 +821,14 @@
  }
  
  void AudioService::EnableVoiceProcessing(bool enable) {
@@ -337,7 +337,7 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
 +        }
 +    }
 +    if (enable) {
-@@ -732,6 +856,14 @@
+@@ -732,6 +854,14 @@
  }
  
  void AudioService::EnableAudioTesting(bool enable) {
@@ -352,7 +352,7 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
 +    }
      if (enable) {
          xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
-@@ -761,7 +870,141 @@
+@@ -761,7 +891,141 @@
  
  void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) { callbacks_ = callbacks; }
  
@@ -494,7 +494,7 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
      if (!codec_->output_enabled()) {
          esp_timer_stop(audio_power_timer_);
          esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
-@@ -788,6 +1062,7 @@
+@@ -788,6 +1052,7 @@
  bool AudioService::IsIdle() {
      std::lock_guard<std::mutex> lock(audio_queue_mutex_);
 -    return audio_encode_queue_.empty() && IsPlaybackDrainedLocked() && audio_testing_queue_.empty();
@@ -503,7 +503,7 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
  }
  
  bool AudioService::IsPlaybackIdle() {
-@@ -805,5 +1083,9 @@
+@@ -805,5 +1070,9 @@
  void AudioService::ResetDecoder() {
      bool notify_drained = false;
      {
