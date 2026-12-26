@@ -20,6 +20,11 @@ C1 is therefore both:
 
 C1 is not a restart of C0.x, and it is not documentation-only. Existing valid implementation and test evidence must be reused. Tests are repeated only when evidence is missing, stale, invalidated by a relevant change, or insufficient for the agreed acceptance criteria.
 
+
+## 1A. C1 entry evidence baseline
+
+The authoritative pre-PIVF reconciliation is `C1-entry-C0x-evidence-review.md`. Use it as the starting evidence inventory when drafting PIVF. It distinguishes desktop/API results, partial desktop streaming/VAD results, direct multi-turn voice evidence, unresolved behavior anomalies, open API/security decisions, and untested CoreS3/device integration. Do not repeat completed tests merely to populate the framework; map existing evidence to PIVF and test only identified gaps or invalidated results.
+
 ## 2. Relationship to the overall roadmap
 
 | Phase | Purpose | Expected outcome |
