@@ -1,0 +1,45 @@
+diff --git a/main/application.h b/main/application.h
+index 0000000..0000000 100644
+--- a/main/application.h
++++ b/main/application.h
+@@ -72,6 +72,11 @@ public:
+      * Network connection starts asynchronously.
+      */
+     void Initialize();
++
++    // Keep the shared Application/audio/display lifecycle, but skip XiaoZhi
++    // protocol activation when another AI service is selected.
++    void SetExternalServiceMode(bool enabled) { external_service_mode_ = enabled; }
+ 
+     /**
+      * Run the main event loop
+@@ -128,6 +133,7 @@ private:
+     bool has_server_time_ = false;
+     bool aborted_ = false;
+     bool assets_version_checked_ = false;
++    bool external_service_mode_ = false;
+     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
+     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+     int clock_ticks_ = 0;
+diff --git a/main/application.cc b/main/application.cc
+index 0000000..0000000 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -1,5 +1,5 @@
+ void Application::HandleNetworkConnectedEvent() {
+     ESP_LOGI(TAG, "Network connected");
+     auto state = GetDeviceState();
++
++    if (external_service_mode_) {
++        if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
++            SetDeviceState(kDeviceStateIdle);
++        }
++        auto display = Board::GetInstance().GetDisplay();
++        display->UpdateStatusBar(true);
++        ESP_LOGI(TAG, "External AI service selected; skipping XiaoZhi activation");
++        return;
++    }
+ 
+     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
+         // Network is ready, start activation
+         SetDeviceState(kDeviceStateActivating);
