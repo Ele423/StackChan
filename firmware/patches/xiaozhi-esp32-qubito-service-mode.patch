@@ -1,19 +1,19 @@
 diff --git a/main/application.h b/main/application.h
 --- a/main/application.h
 +++ b/main/application.h
-@@ -62,1 +62,6 @@
+@@ -62,1 +62,5 @@
      void Initialize();
 +
 +    // Keep the shared Application/audio/display lifecycle, but skip XiaoZhi
 +    // protocol activation when another AI service is selected.
 +    void SetExternalServiceMode(bool enabled) { external_service_mode_ = enabled; }
-@@ -151,1 +156,2 @@
+@@ -151,1 +155,2 @@
      bool assets_version_checked_ = false;
 +    bool external_service_mode_ = false;
 diff --git a/main/application.cc b/main/application.cc
 --- a/main/application.cc
 +++ b/main/application.cc
-@@ -289,3 +289,13 @@
+@@ -290,3 +290,14 @@
      ESP_LOGI(TAG, "Network connected");
      auto state = GetDeviceState();
 +
