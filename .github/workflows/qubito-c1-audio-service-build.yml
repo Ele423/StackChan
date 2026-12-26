@@ -1,0 +1,49 @@
+name: Qubito C1 AudioService integration build
+
+on:
+  push:
+    branches:
+      - qubito-c1-provider-framework
+    paths:
+      - "firmware/**"
+      - ".github/workflows/qubito-c1-audio-service-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audio-service-build:
+    name: Apply pinned patches and build CoreS3 firmware
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    container:
+      image: espressif/idf:v6.1.1
+    env:
+      IDF_GIT_SAFE_DIR: ${{ github.workspace }}
+    steps:
+      - name: Check out C1 branch
+        uses: actions/checkout@v4
+
+      - name: Fetch pinned dependencies and apply patches in order
+        working-directory: firmware
+        shell: bash
+        run: |
+          python3 fetch_repos.py
+          test -f xiaozhi-esp32/main/audio/audio_service.h
+          test -f xiaozhi-esp32/main/audio/audio_service.cc
+          git -C xiaozhi-esp32 diff --check
+          git -C xiaozhi-esp32 diff --name-only | grep -Fx "main/audio/audio_service.h"
+          git -C xiaozhi-esp32 diff --name-only | grep -Fx "main/audio/audio_service.cc"
+          echo "All configured XiaoZhi patches applied cleanly."
+          git -C xiaozhi-esp32 diff --stat
+
+      - name: Clean ESP-IDF CoreS3 build
+        working-directory: firmware
+        shell: bash
+        run: |
+          source /opt/esp/idf/export.sh
+          idf.py --version
+          idf.py -B build-c1-audio -D IDF_TARGET=esp32s3 build
+          test -s build-c1-audio/stack-chan.bin
+          python -m esptool --chip esp32s3 image-info build-c1-audio/stack-chan.bin
