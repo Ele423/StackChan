@@ -20,7 +20,8 @@
         "branch": "v2.5.2",
         "patches": [
             "patches/xiaozhi-esp32-stackchan-baseline.patch",
-            "patches/xiaozhi-esp32.patch"
+            "patches/xiaozhi-esp32.patch",
+            "patches/xiaozhi-esp32-qubito-service-mode.patch"
         ]
     },
     {
