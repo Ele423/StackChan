@@ -380,8 +380,7 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
          xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
      }
  }
-@@ -732,6 +860,14 @@
- }
+@@ -733,5 +861,13 @@
  
  void AudioService::EnableAudioTesting(bool enable) {
 +    std::lock_guard<std::mutex> route_control_lock(external_route_control_mutex_);
