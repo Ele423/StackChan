@@ -53,3 +53,31 @@ target_include_directories(voice_mode_router_test PRIVATE
 target_compile_features(voice_mode_router_test PRIVATE cxx_std_17)
 
 add_test(NAME voice_mode_router_test COMMAND $<TARGET_FILE:voice_mode_router_test>)
+
+add_executable(ai_service_credentials_nvs_test
+    ai_service_credentials_nvs_test.cpp
+    ../main/ai_service/ai_service_credentials.cpp
+    ../main/ai_service/ai_service_settings.cpp
+)
+
+target_include_directories(ai_service_credentials_nvs_test PRIVATE
+    nvs_settings_stubs
+    ../main
+)
+
+target_compile_features(ai_service_credentials_nvs_test PRIVATE cxx_std_17)
+
+add_test(NAME ai_service_credentials_nvs_test COMMAND $<TARGET_FILE:ai_service_credentials_nvs_test>)
+
+add_executable(gemini_live_protocol_test
+    gemini_live_protocol_test.cpp
+    ../main/ai_service/providers/gemini_live_protocol.cpp
+)
+
+target_include_directories(gemini_live_protocol_test PRIVATE
+    ../main
+)
+
+target_compile_features(gemini_live_protocol_test PRIVATE cxx_std_17)
+
+add_test(NAME gemini_live_protocol_test COMMAND $<TARGET_FILE:gemini_live_protocol_test>)

@@ -3,6 +3,7 @@
 #include "providers/mock_provider.h"
 
 #ifdef ESP_PLATFORM
+#include "providers/gemini_live_provider.h"
 #include "providers/xiaozhi_provider.h"
 #endif
 
@@ -17,6 +18,12 @@ std::unique_ptr<AIService> CreateAIService(AIServiceProvider provider) {
         case AIServiceProvider::XiaoZhi:
 #ifdef ESP_PLATFORM
             return std::make_unique<XiaoZhiProvider>();
+#else
+            return nullptr;
+#endif
+        case AIServiceProvider::GeminiLive:
+#ifdef ESP_PLATFORM
+            return std::make_unique<GeminiLiveProvider>();
 #else
             return nullptr;
 #endif

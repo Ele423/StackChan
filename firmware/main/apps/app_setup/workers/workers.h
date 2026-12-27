@@ -342,6 +342,7 @@ private:
     lv_obj_t* _direct_model = nullptr;
     lv_obj_t* _custom_model = nullptr;
     lv_obj_t* _endpoint = nullptr;
+    lv_obj_t* _device_token = nullptr;
     lv_obj_t* _gateway_url = nullptr;
     lv_obj_t* _direct_voice = nullptr;
     lv_obj_t* _gateway_voice = nullptr;
@@ -349,6 +350,7 @@ private:
     lv_obj_t* _back = nullptr;
     Page _page = Page::Main;
     bool _loaded = false;
+    bool _has_device_credentials = false;
     bool _mock_models_loaded = false;
     qubito::ai::QubitoAIConfig _config;
     std::vector<qubito::ai::AIModelDescriptor> _models;

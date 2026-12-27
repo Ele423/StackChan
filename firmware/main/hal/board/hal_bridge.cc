@@ -140,9 +140,12 @@ void start_xiaozhi_app()
     if (service_result != qubito::ai::AIServiceResult::Ok) {
         ESP_LOGE(_tag, "Qubito AI Service is not available for the selected mode: %d",
                  static_cast<int>(service_result));
-        const char* alert_msg = !config_loaded
-                                    ? "AI settings unreadable; open Setup to re-save"
-                                    : "Selected AI service not yet enabled; choose XiaoZhi in Setup";
+        const char* alert_msg = "Selected AI service not yet enabled; choose XiaoZhi in Setup";
+        if (!config_loaded) {
+            alert_msg = "AI settings unreadable; open Setup to re-save";
+        } else if (service_result == qubito::ai::AIServiceResult::InvalidArgument) {
+            alert_msg = "Set Token Issuer URL & Device Token in Setup";
+        }
         app.Schedule([&app, alert_msg]() { app.Alert("AI Service", alert_msg, "neutral"); });
     }
 

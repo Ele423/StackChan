@@ -30,20 +30,27 @@ AIServiceResult StartConfiguredAIService(AIService::EventCallback callback) {
         return AIServiceResult::InvalidState;
     }
 
-    // Runtime selection is driven by the persisted user choice, not build-time
-    // provider macros. Direct Cloud AI and Local AI Gateway are intentionally
-    // fail-closed until their provider/gateway implementations are integrated.
-    if (selected.active_service != AIServiceType::XiaoZhi) {
+    AIServiceConfig config;
+    if (selected.active_service == AIServiceType::XiaoZhi) {
+        config.provider = AIServiceProvider::XiaoZhi;
+    } else if (selected.active_service == AIServiceType::DirectCloudAI &&
+               selected.direct_cloud.provider == AIProvider::GoogleGemini) {
+        config.provider = AIServiceProvider::GeminiLive;
+        config.endpoint = selected.direct_cloud.endpoint;
+        config.model = !selected.direct_cloud.custom_model_id.empty()
+                           ? selected.direct_cloud.custom_model_id
+                           : selected.direct_cloud.model_id;
+        config.voice_id = selected.direct_cloud.voice_id;
+    } else {
+        // Other Direct Cloud AI providers (C2/C3) and Local AI Gateway (Phase D)
+        // remain intentionally fail-closed until their adapters are integrated.
         return AIServiceResult::Unsupported;
     }
 
-    service = CreateAIService(AIServiceProvider::XiaoZhi);
+    service = CreateAIService(config.provider);
     if (!service) {
         return AIServiceResult::Unsupported;
     }
-
-    AIServiceConfig config;
-    config.provider = AIServiceProvider::XiaoZhi;
 
     const auto initialized = service->initialize(config, std::move(callback));
     if (initialized != AIServiceResult::Ok) {

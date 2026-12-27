@@ -1,4 +1,5 @@
 #include "workers.h"
+#include "ai_service/ai_service_credentials.h"
 #include "ai_service/ai_service_settings.h"
 #include "ai_service/ai_service_model_discovery.h"
 
@@ -75,6 +76,8 @@ AIServiceSettingsWorker::~AIServiceSettingsWorker() {
 void AIServiceSettingsWorker::load() {
     _loaded = qubito::ai::LoadQubitoAIConfig(_config);
     if (!_loaded) _config = qubito::ai::QubitoAIConfig{};
+    _has_device_credentials = qubito::ai::HasDeviceIssuerCredentials();
+    _config.direct_cloud.credential_configured = _has_device_credentials;
     refreshMockModels();
 }
 
@@ -90,7 +93,7 @@ void AIServiceSettingsWorker::render() {
     _status = nullptr;
     _service_xiaozhi = _service_direct = _service_gateway = nullptr;
     _provider_button = _mode_button = _model_button = _refresh_button = nullptr;
-    _direct_model = _custom_model = _endpoint = _gateway_url = nullptr;
+    _direct_model = _custom_model = _endpoint = _device_token = _gateway_url = nullptr;
     _direct_voice = _gateway_voice = nullptr;
     _save = _back = nullptr;
 
@@ -106,12 +109,18 @@ void AIServiceSettingsWorker::render() {
         make_label(_panel, "Direct Cloud AI", 4, y); y += 24;
         _provider_button = make_button(_panel, provider_name(_config.direct_cloud.provider), 4, y, this); y += 36;
         make_label(_panel, "AI Model ID", 4, y); y += 18;
-        _direct_model = make_textarea(_panel, _config.direct_cloud.model_id.c_str(), "Provider model ID", 4, y, 96, this); y += 40;
+        const char* model_hint =
+            _config.direct_cloud.provider == qubito::ai::AIProvider::GoogleGemini
+                ? "gemini-live-1 (default)"
+                : "Provider model ID";
+        _direct_model = make_textarea(_panel, _config.direct_cloud.model_id.c_str(), model_hint, 4, y, 96, this); y += 40;
         make_label(_panel, "Custom Model ID (optional)", 4, y); y += 18;
         _custom_model = make_textarea(_panel, _config.direct_cloud.custom_model_id.c_str(), "Custom model ID", 4, y, 96, this); y += 40;
-        make_label(_panel, "API Endpoint (if required)", 4, y); y += 18;
-        _endpoint = make_textarea(_panel, _config.direct_cloud.endpoint.c_str(), "https://...", 4, y, 192, this); y += 40;
-        make_label(_panel, "API key: secure credential setup is a later integration", 4, y); y += 22;
+        make_label(_panel, "Token Issuer URL", 4, y); y += 18;
+        _endpoint = make_textarea(_panel, _config.direct_cloud.endpoint.c_str(), "http(s)://issuer:8080", 4, y, 192, this); y += 40;
+        make_label(_panel, "Device Auth Token (not API key)", 4, y); y += 18;
+        const char* tok_hint = _has_device_credentials ? "Saved (leave blank to keep)" : "Enter device bearer token";
+        _device_token = make_textarea(_panel, "", tok_hint, 4, y, 256, this, true); y += 40;
         make_label(_panel, "Voice ID", 4, y); y += 18;
         _direct_voice = make_textarea(_panel, _config.direct_cloud.voice_id.c_str(), "Optional voice ID", 4, y, 64, this);
     } else {
@@ -164,6 +173,33 @@ void AIServiceSettingsWorker::save() {
     if (_gateway_url) _config.gateway.gateway_url = lv_textarea_get_text(_gateway_url);
     if (_direct_voice) _config.direct_cloud.voice_id = lv_textarea_get_text(_direct_voice);
     if (_gateway_voice) _config.gateway.voice_id = lv_textarea_get_text(_gateway_voice);
+
+    if (_device_token) {
+        const std::string entered_token = lv_textarea_get_text(_device_token);
+        if (!entered_token.empty()) {
+            qubito::ai::DeviceIssuerCredentials creds;
+            creds.issuer_url = _config.direct_cloud.endpoint;
+            creds.device_token = entered_token;
+            if (!qubito::ai::SaveDeviceIssuerCredentials(creds)) {
+                lv_label_set_text(_status, "Invalid issuer URL or token (do not enter AIza key)");
+                return;
+            }
+            lv_textarea_set_text(_device_token, "");
+        } else if (_has_device_credentials && !_config.direct_cloud.endpoint.empty()) {
+            qubito::ai::DeviceIssuerCredentials existing;
+            if (qubito::ai::LoadDeviceIssuerCredentials(existing) && !existing.device_token.empty() &&
+                existing.issuer_url != qubito::ai::NormalizeIssuerUrl(_config.direct_cloud.endpoint)) {
+                existing.issuer_url = _config.direct_cloud.endpoint;
+                if (!qubito::ai::SaveDeviceIssuerCredentials(existing)) {
+                    lv_label_set_text(_status, "Invalid Token Issuer URL");
+                    return;
+                }
+            }
+        }
+        _has_device_credentials = qubito::ai::HasDeviceIssuerCredentials();
+        _config.direct_cloud.credential_configured = _has_device_credentials;
+    }
+
     if (qubito::ai::SaveQubitoAIConfig(_config)) {
         lv_label_set_text(_status, "Saved locally");
     } else {
@@ -216,8 +252,9 @@ void AIServiceSettingsWorker::onEvent(lv_event_t* event) {
     }
     if (code == LV_EVENT_FOCUSED || code == LV_EVENT_CLICKED) {
         if (target == self->_direct_model || target == self->_custom_model ||
-            target == self->_endpoint || target == self->_gateway_url ||
-            target == self->_direct_voice || target == self->_gateway_voice) {
+            target == self->_endpoint || target == self->_device_token ||
+            target == self->_gateway_url || target == self->_direct_voice ||
+            target == self->_gateway_voice) {
             self->showKeyboard(target);
             return;
         }
