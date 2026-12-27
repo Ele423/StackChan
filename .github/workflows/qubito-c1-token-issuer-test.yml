@@ -1,0 +1,37 @@
+name: Qubito C1 Token Issuer Tests
+
+on:
+  push:
+    branches:
+      - qubito-c1-provider-framework
+    paths:
+      - "services/token-issuer/**"
+      - ".github/workflows/qubito-c1-token-issuer-test.yml"
+  pull_request:
+    branches:
+      - qubito-c1-provider-framework
+    paths:
+      - "services/token-issuer/**"
+      - ".github/workflows/qubito-c1-token-issuer-test.yml"
+  workflow_dispatch:
+
+jobs:
+  token-issuer-tests:
+    name: Token Issuer unit tests & syntax check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Byte-compile check
+        run: |
+          python3 -m py_compile services/token-issuer/server.py services/token-issuer/test_server.py services/token-issuer/smoke_test_gemini_live.py
+
+      - name: Run token issuer unit tests
+        run: |
+          python3 -m unittest discover -s services/token-issuer -v

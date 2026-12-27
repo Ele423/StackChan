@@ -3,7 +3,7 @@
 **Status:** Living architecture and roadmap control record  
 **Current planning phase:** C1  
 **Current branch:** `qubito-c1-provider-framework`  
-**Last reviewed:** 2026-12-26
+**Last reviewed:** 2026-12-27
 
 ---
 
@@ -194,3 +194,45 @@ Proceed with C1 as defined in `C1-provider-framework-and-gemini-plan.md`:
 - At C1 exit, reassess whether C2 should proceed with OpenAI Realtime or whether evidence justifies adjusting the provider sequence or scope.
 
 **Planning principle:** The architecture is governed by stable decisions and explicit change records—not by an inflexible phase sequence. Each phase must leave behind an updated, evidence-based view of the whole Qubito system.
+
+---
+
+## 10. Phase C1 — Mid-Phase Review (Checkpoint #3: AudioService Hardening & T25/T28 Lock)
+
+- **Review date:** 2026-12-27
+- **Review point:** Mid-phase (C1 Checkpoint #3)
+- **Overall status:** In progress
+- **Recommendation:** Proceed to PR #4 (CoreS3 Gemini Live firmware transport & voice adapter)
+
+### 1. Intended outcomes verified in this checkpoint
+- Close all three C1 `AudioService` lifecycle findings and add CoreS3 AEC capture + native 24 kHz playback + `Application` external-mode arbitration without altering XiaoZhi or original StackChan personalities/motions.
+- Lock the Gemini Live API/model contract (T25) and device authentication/ephemeral-token architecture (T28) for both local LAN (Mac/`superPi`) and Cloud Run deployment.
+
+### 2. Deliverables and acceptance
+| Deliverable | Status | Evidence | Gap / action |
+|---|---|---|---|
+| PR #2: Hardened `AudioService` & `Application` patches + C0.1 `VoiceModeRouter` + CTest | Complete (E3) | Merged to `qubito-c1-provider-framework` @ `9761cc3`; CI `#52057954928` passed (`3,824,224` bytes, 26% app partition free, `4/4` host tests) | E4 physical CoreS3 runtime validation pending (T29–T32, T35–T39) |
+| PR #3: T25 API/model lock & T28 minimal auth-only token issuer (`services/token-issuer/`) | Complete (E1/Unit) | Python stdlib server, `Dockerfile` (Cloud Run ready), `12/12` unit/HTTP tests, optional desktop smoke test, CI workflow | CoreS3 NVS device-credential boundary & live E4 token fetch pending in PR #4 |
+| PR #4: CoreS3 Gemini Live WSS/TLS client & `GeminiLiveAdapter` | Next | Not yet implemented | Implement over `esp-ml307` HTTP/WS + `cJSON` + hardened `AudioService` route |
+
+### 3. Architecture area status
+| Area | Status | Change since C1 entry | Impact |
+|---|---|---|---|
+| Protected baseline / XiaoZhi | Protected & intact | B2 (`bce6eb16`), Pilot, Backup A0/A untouched; StackChan face/emotions/motions preserved in `external_service_mode_` | Zero regression risk to frozen baselines |
+| Direct Cloud AI / providers | Ready for adapter implementation | T25 locked to `models/gemini-live-1` (`v1beta` `BidiGenerateContentConstrained`); T28 token issuer built | Unblocks PR #4 firmware client |
+| Voice modes / common interfaces | Advancing | `VoiceModeRouter` implemented & unit-tested; explicit AudioService route lease & turn IDs hardened | C0.1 contracts enforced at compile & test time |
+| Audio ownership / hardware | Hardened (E3) | Shared `AfeAudioEngine` AEC tap + native 24 kHz CoreS3 playback + 16-slot bounded external playback queue | Eliminates resampling overhead & mitigates acoustic echo (G-06) |
+| Security / credentials / privacy | Designed & issuer implemented | Long-lived `GEMINI_API_KEY` strictly server-side in `services/token-issuer/`; constant-time per-device bearer tokens + rate limiting; ephemeral tokens RAM-only on CoreS3 | Satisfies C0.2 security invariant; never proxies audio |
+| Local AI Gateway | Deferred (Phase D) | Explicitly separated from minimal auth-only token issuer; planned for follow-on Phase D work | Prevents conflating token minting with media/agent gateway |
+| UI / device interaction | Preserved | Non-intrusive `app.Alert` on unsupported service; existing avatar/servos/display untouched | Preserves original StackChan UX |
+| Build / release / recovery | Green CI (E3), no flash | Clean ESP-IDF 6.1.1 CoreS3 build + host tests + token-issuer tests in CI; no flashing performed | Safe to continue to PR #4 |
+
+### 4. Decisions made or changed (Change Control)
+| Change ID / Decision | Previous position | New position | Rationale / evidence | Affected phases |
+|---|---|---|---|---|
+| **C1-CHG-01 (T25, 2026-12-27):** Gemini Live API & Model Lock | Open between desktop-tested `gemini-3.8-live` (`v1alpha`) and `gemini-live-1` (`v1beta`) | **Locked:** `models/gemini-live-1` on `v1beta` (`POST /v1beta/auth_tokens`, `BidiGenerateContentConstrained`, `Authorization: Token <token>`, 16 kHz in / 24 kHz out) | GA status (Free & Paid tiers), stable `v1beta` constrained ephemeral-token endpoint, 24 kHz output matches CoreS3 AW88298 codec natively without resampling | C1 (firmware & issuer) |
+| **C1-CHG-02 (T28, 2026-12-27):** Token Issuer Hosting & Device Auth | Open design | **Locked:** Single stdlib Python auth-only issuer (`services/token-issuer/`) supporting **both** local LAN (Mac/`superPi`) and Google Cloud Run (`Dockerfile`), authenticated via per-device bearer tokens (`hmac.compare_digest` + rate limit), zero media proxying | Supports immediate local development while staying cloud-portable when moving work off LAN; cleanly distinct from Phase D Local AI Gateway | C1 (direct cloud); Phase D remains separate |
+
+### 5. Risks and next focus
+- Raw `gemini-live-1` audio output MIME verification (`G-09`) can be checked via `services/token-issuer/smoke_test_gemini_live.py` and will be validated directly in PR #4 CoreS3 parsing.
+- Physical CoreS3 TLS/SNTP, heap/PSRAM/stack/watchdog (`T26–T34`), barge-in (`T37`), and XiaoZhi/StackChan regression (`T35`, `T39`) remain **E4 gates** before any release claim.
