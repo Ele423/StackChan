@@ -26,11 +26,14 @@ file(GLOB_RECURSE STACK_CHAN_SOURCES
 # Qubito AI Service: thin adapter over XiaoZhi's existing application lifecycle.
 list(APPEND STACK_CHAN_SOURCES
     "ai_service/ai_service_settings.cpp"
+    "ai_service/ai_service_credentials.cpp"
     "ai_service/ai_service_model_discovery.cpp"
     "ai_service/ai_service_factory.cpp"
     "ai_service/ai_service_runtime.cpp"
     "ai_service/providers/mock_provider.cpp"
     "ai_service/providers/xiaozhi_provider.cpp"
+    "ai_service/providers/gemini_live_protocol.cpp"
+    "ai_service/providers/gemini_live_provider.cpp"
 )
 
 set(STACK_CHAN_INCLUDE_DIRS 

@@ -1,13 +1,14 @@
 diff --git a/main/application.cc b/main/application.cc
-index 9ce55964..d0e27638 100644
+index 9ce55964..e524c6f6 100644
 --- a/main/application.cc
 +++ b/main/application.cc
-@@ -291,6 +291,24 @@ void Application::HandleNetworkConnectedEvent() {
+@@ -291,6 +291,25 @@ void Application::HandleNetworkConnectedEvent() {
      ESP_LOGI(TAG, "Network connected");
      auto state = GetDeviceState();
  
 +    if (external_service_mode_) {
 +        if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
++            SetDeviceState(kDeviceStateActivating);
 +            SetDeviceState(kDeviceStateIdle);
 +        }
 +        auto display = Board::GetInstance().GetDisplay();
@@ -27,7 +28,7 @@ index 9ce55964..d0e27638 100644
      if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
          // Network is ready, start activation
          SetDeviceState(kDeviceStateActivating);
-@@ -320,10 +338,21 @@ void Application::HandleNetworkDisconnectedEvent() {
+@@ -320,10 +339,21 @@ void Application::HandleNetworkDisconnectedEvent() {
      if (state == kDeviceStateNotifying) {
          StopNotification();
      }
@@ -52,7 +53,7 @@ index 9ce55964..d0e27638 100644
      }
  
      // Update the status bar immediately to show the network state
-@@ -738,6 +767,44 @@ void Application::RemoveDeviceStateChangeListener(int listener_id) {
+@@ -738,6 +768,44 @@ void Application::RemoveDeviceStateChangeListener(int listener_id) {
      state_machine_.RemoveStateChangeListener(listener_id);
  }
  
@@ -97,7 +98,7 @@ index 9ce55964..d0e27638 100644
  void Application::Alert(const char* status, const char* message, const char* emotion,
                          const std::string_view& sound) {
      ESP_LOGW(TAG, "Alert [%s] %s: %s", emotion, status, message);
-@@ -787,6 +854,20 @@ void Application::HandleToggleChatEvent() {
+@@ -787,6 +855,20 @@ void Application::HandleToggleChatEvent() {
          return;
      }
  
@@ -118,7 +119,7 @@ index 9ce55964..d0e27638 100644
      if (!protocol_) {
          ESP_LOGE(TAG, "Protocol not initialized");
          return;
-@@ -848,6 +929,20 @@ void Application::HandleStartListeningEvent() {
+@@ -848,6 +930,20 @@ void Application::HandleStartListeningEvent() {
          return;
      }
  
@@ -139,7 +140,7 @@ index 9ce55964..d0e27638 100644
      if (!protocol_) {
          ESP_LOGE(TAG, "Protocol not initialized");
          return;
-@@ -876,6 +971,16 @@ void Application::HandleStopListeningEvent() {
+@@ -876,6 +972,16 @@ void Application::HandleStopListeningEvent() {
          audio_service_.EnableAudioTesting(false);
          SetDeviceState(kDeviceStateWifiConfiguring);
          return;
@@ -156,7 +157,7 @@ index 9ce55964..d0e27638 100644
      } else if (state == kDeviceStateListening) {
          if (protocol_) {
              protocol_->SendStopListening();
-@@ -1007,8 +1112,10 @@ void Application::HandleStateChangedEvent() {
+@@ -1007,8 +1113,10 @@ void Application::HandleStateChangedEvent() {
                  display->SetEmotion(
                      "neutral");  // Then set emotion (wechat mode checks child count)
              }
@@ -169,7 +170,7 @@ index 9ce55964..d0e27638 100644
              break;
          case kDeviceStateConnecting:
              display->SetStatus(Lang::Strings::CONNECTING);
-@@ -1019,6 +1126,10 @@ void Application::HandleStateChangedEvent() {
+@@ -1019,6 +1127,10 @@ void Application::HandleStateChangedEvent() {
              display->SetStatus(Lang::Strings::LISTENING);
              display->SetEmotion("neutral");
  
@@ -180,7 +181,7 @@ index 9ce55964..d0e27638 100644
              // Make sure the audio processor is running
              if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
                  // For auto mode, wait for the playback queue to drain before enabling
-@@ -1037,6 +1148,10 @@ void Application::HandleStateChangedEvent() {
+@@ -1037,6 +1149,10 @@ void Application::HandleStateChangedEvent() {
          case kDeviceStateSpeaking:
              display->SetStatus(Lang::Strings::SPEAKING);
  
@@ -191,7 +192,7 @@ index 9ce55964..d0e27638 100644
              if (listening_mode_ != kListeningModeRealtime) {
                  audio_service_.EnableVoiceProcessing(false);
                  // Only AFE wake word can be detected in speaking mode
-@@ -1062,7 +1177,7 @@ void Application::HandleStateChangedEvent() {
+@@ -1062,7 +1178,7 @@ void Application::HandleStateChangedEvent() {
  void Application::StartListeningAudio() {
      // Runs in the main loop, either directly from HandleStateChangedEvent or
      // deferred via MAIN_EVENT_PLAYBACK_DRAINED once the playback queue drains.
@@ -200,7 +201,7 @@ index 9ce55964..d0e27638 100644
          return;
      }
  
-@@ -1166,6 +1281,17 @@ void Application::Schedule(std::function<void()>&& callback) {
+@@ -1166,6 +1282,17 @@ void Application::Schedule(std::function<void()>&& callback) {
  void Application::AbortSpeaking(AbortReason reason) {
      ESP_LOGI(TAG, "Abort speaking");
      aborted_ = true;

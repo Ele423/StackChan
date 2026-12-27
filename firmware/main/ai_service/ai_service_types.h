@@ -10,7 +10,7 @@ enum class AIServiceType : std::uint8_t { XiaoZhi = 0, DirectCloudAI = 1, LocalA
 enum class AIProvider : std::uint8_t { OpenAI = 0, GoogleGemini = 1, AnthropicClaude = 2, Custom = 3 };
 enum class ModelSelectionMode : std::uint8_t { GatewayManaged = 0, DeviceSelected = 1 };
 
-enum class AIServiceProvider { MockA, MockB, XiaoZhi };
+enum class AIServiceProvider { MockA, MockB, XiaoZhi, GeminiLive };
 enum class AIServiceState { Uninitialized, Disconnected, Connecting, Connected, Listening, Speaking, Error };
 enum class AIServiceResult { Ok, NotInitialized, InvalidState, InvalidArgument, Unsupported };
 enum class AIServiceEventType { StateChanged, TextReceived, AudioReceived, Error };
@@ -28,6 +28,7 @@ struct AIServiceConfig {
     AIServiceProvider provider = AIServiceProvider::MockA;
     std::string endpoint;
     std::string model;
+    std::string voice_id;
 };
 
 struct AIServiceCapabilities {
