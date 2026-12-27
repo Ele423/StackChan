@@ -41,7 +41,7 @@ diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
  struct DebugStatistics {
      uint32_t input_count = 0;
      uint32_t decode_count = 0;
-@@ -141,6 +172,17 @@
+@@ -141,6 +172,18 @@
  
      void SetCallbacks(AudioServiceCallbacks& callbacks);
  
