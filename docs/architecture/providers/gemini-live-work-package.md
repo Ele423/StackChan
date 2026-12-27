@@ -1,0 +1,301 @@
+# Gemini Live Provider Work Package
+
+> C1 reference-provider work package, based on `docs/architecture/provider-work-package-template.md`. This package preserves historical C0.x outcomes and distinguishes desktop evidence from target-device qualification. PIVF v1.0 is applied incrementally; this is an engineering implementation package, not a separate documentation prerequisite.
+
+## 1. Package identity
+
+- **Provider:** Google Gemini Developer API
+- **Desktop-tested model candidate:** `gemini-3.8-live`
+- **API surface/version used in successful desktop tests:** legacy `BidiGenerateContent` Live WebSocket, configured with API version `v1alpha`; token creation also used `v1alpha`
+- **Alternative documented candidate:** Gemini Live 1 (`gemini-live-1`), documented as Stable/GA in the C0.2 research record; not the model used in the successful desktop runs
+- **SDK/protocol:** `google-genai` 3.9.0; stateful secure Live WebSocket
+- **Endpoint/region:** Gemini Developer API Live WebSocket; exact endpoint must be locked with the API/model decision
+- **PIVF version:** 1.0
+- **Provider package revision:** initial C1 handoff
+- **Target device:** M5Stack CoreS3 / StackChan
+- **Target firmware branch:** `qubito-c1-provider-framework`
+- **Build baseline at handoff:** `8f7608e2759eb54eaadf434ea0d80c4456fac5a4` (short SHA `8f7608e2`)
+- **Owner/reviewer:** Qubito project / next assigned engineering agent
+- **Status:** desktop qualification partially demonstrated; C1 AudioService integration patch builds; Gemini firmware provider not implemented; device validation not started
+
+**Source-of-truth note:** `C0.2-provider-feasibility.md` contains the historical C0.2 research and execution record. Its appended T15–T17 execution section is the later evidence record; earlier planning tables are preserved as historical snapshots. `C1-entry-C0x-evidence-review.md` records the C1 entry assessment. The C0.1 voice interface design and C0 architecture ADR remain authoritative for architecture contracts.
+
+## 2. Intended scope and product experience
+
+- **User-visible service label:** Direct Cloud AI
+- **Intended voice mode:** Native Real-Time Voice (first Gemini implementation)
+- **Required modalities:** live microphone audio input and provider audio output; text/transcription events may be exposed as supported diagnostics/UI
+- **Required behaviors:** continuous audio streaming, multi-turn context, automatic or explicitly selected VAD behavior, clean silence handling, interruption/cancellation, safe reconnect/expiry handling, bounded queues, and AudioService-owned playback/capture
+- **Out of scope for this package:** full Local AI Gateway, multi-agent orchestration, provider marketplace, and full Pipeline Voice implementation. The architecture must not preclude Pipeline Voice as a separate first-class mode.
+- **Known product constraints:**
+  - Provider/model selection and voice-mode selection are separate dimensions.
+  - Native Real-Time Voice and Pipeline Voice remain distinct first-class modes.
+  - AudioService is the sole physical microphone reader and speaker writer. Provider code must not access codecs directly or create a second audio lifecycle.
+  - The existing XiaoZhi path remains first-class, selectable and behaviorally preserved. Do not replace the existing Application or create a second Application/AudioService.
+  - Preserve StackChan face/avatar, servo, display, Wi-Fi, wake/listen behavior, status UI and hardware abstractions.
+  - The Direct Cloud AI implementation must use the common session/turn contracts and explicit AudioService route lease.
+  - No long-lived provider key, service-account key, OAuth refresh credential or equivalent secret may be embedded in firmware, NVS, logs, crash output, screenshots or ordinary exports.
+  - The minimal token issuer is a narrow credential service, not a media proxy and not the future Local AI Gateway.
+  - No changes to frozen B2 or Pilot. No flashing until build, recovery and release checks are explicitly satisfied.
+  - Apply PIVF incrementally while implementing the provider; do not turn PIVF review into a prerequisite project that delays firmware engineering.
+
+## 3. Provider qualification
+
+| Topic | Finding | Evidence/source | State | Risk/action |
+|---|---|---|---|---|
+| API/model availability | Desktop model enumeration returned `gemini-3.8-live` with `bidiGenerateContent` in supported generation methods. Gemini Live 1 (`gemini-live-1`) is a separate documented stable candidate. | C0.2 research and desktop test record | Verified for desktop enumeration; production selection open | Close T25; do not conflate API generations |
+| API surface/version | Successful direct voice tests used `BidiGenerateContent` with API version `v1alpha`; token creation also used `v1alpha`. | T15.2 / C0.2 | Verified for tested desktop configuration | Confirm supported lifecycle and production status before lock |
+| SDK/protocol | `google-genai` 3.9.0; Live WebSocket connection and audio event flow worked on macOS. SDK emitted experimental warnings for token creation/ephemeral-token support. | T05, T06, T15.x | Verified desktop; experimental warnings observed | Decide whether SDK is suitable for firmware/backend roles; firmware likely needs native ESP-IDF transport |
+| Authentication/token | Desktop ephemeral token issuance worked; one-use constraint and model/audio configuration were supplied. | T05, T21, T15.x | Configured/partially verified desktop | Full token scope, expiry, renewal and device-issuer trust remain open |
+| Credential lifecycle | Long-lived Gemini key was used only in the desktop development environment; it is not to be placed in firmware. | C0.2 security record | Documented | Build and secure a minimal issuer; verify no secret leakage |
+| Privacy/security | Provider audio goes directly from device to Gemini after token issuance; issuer must not proxy media. Session resumption is an explicit privacy decision and must not be enabled implicitly. | C0.2 research and agreed architecture | Documented | Device identity/enrollment and session retention decision remain open |
+| Rate limits/quotas | No meaningful device or production quota qualification recorded. | No qualifying test evidence | Unknown | Check selected model/API quotas and failure semantics |
+| Cost/session limits | Desktop test was small; token/session lifetime and production limits not established. | C0.2 research | Documented/unknown | Verify model-specific cost, duration and expiry limits before release |
+| Endpoint/region/TLS | macOS secure Live WebSocket connected. | T06, T15.x | Verified desktop only | CoreS3 TLS, certificate trust and device-time behavior untested |
+| Device feasibility | No Gemini provider firmware runtime test on CoreS3. C1 AudioService route integration patch applies and compiles. | C1 CI run #52031159831 | Build evidence only (E3); device capability unknown | Complete AudioService semantic fixes, Gemini adapter, then device validation |
+
+### 3.1 API/model candidates — do not conflate
+
+| Candidate | API/protocol/authentication | Evidence | Decision |
+|---|---|---|---|
+| Gemini Developer API `gemini-live-1` | Current documented Live API surface; documented ephemeral-token path and `v1beta` Live WebSocket | Researched/documented; not used in successful desktop conversation | Leading production candidate in initial research, but not yet locked |
+| Gemini Developer API `gemini-3.8-live` | Legacy `BidiGenerateContent` Live WebSocket; SDK and ephemeral-token calls configured for `v1alpha` | Successful desktop live microphone conversation and multi-turn use | Current desktop-proven candidate; T25 decision remains open |
+| Backup A historical experiment | `gemini-2.5-flash-native-audio-preview-12-2025`, `v1beta` `BidiGenerateContent`, direct API key in WSS URL | Historical device firmware image inspection only; not a current C1 validation | Do not blindly port its API/auth design; its long-lived-key URL approach is not acceptable |
+
+The SDK warned that token creation/ephemeral-token support was experimental. Do not infer that `gemini-live-1`, `gemini-3.8-live`, Gemini Live Duplex 1, and the older preview model share endpoint, message schema, model IDs or credential rules.
+
+## 4. Capability matrix
+
+Evidence levels: E0 documentation/research; E1 API-level; E2 desktop execution; E3 firmware build/artifact; E4 target-device execution; E5 release/regression proof. A desktop result is never a device pass.
+
+| Capability | Support | Verification state | Highest evidence | Desktop-verified facts | Device status / limitation |
+|---|---|---|---|---|---|
+| Native real-time session | Supported by tested candidate | Verified on desktop | E2 | Live session established using `gemini-3.8-live` / `BidiGenerateContent` | CoreS3 session not tested |
+| Audio input | Supported | Verified on desktop | E2 | Mac mic PCM16 mono at 16 kHz; T14 and T15.2 used concurrent live capture | CoreS3 AudioService PCM route not runtime tested |
+| Audio output | Supported | Partially verified | E2 | Provider returned audio; local playback worked | Raw response payload encoding/rate was not independently validated from provider metadata; device playback not tested |
+| Text input/output | Supported | Verified on desktop | E2 | Input/output transcription and response text observed | Device UI/event mapping not implemented/verified |
+| STT | Supported as Live input transcription | Partially verified | E2 | D2 recognized “Remember this number 427”; T15.1 recognized only “Gemini, this is the” | Recognition robustness/language behavior on CoreS3 unknown |
+| Conversation inference | Supported | Verified on desktop | E2 | Contextual response about 427 and multi-turn conversation confirmed | Device session/context lifecycle untested |
+| TTS / generated audio | Supported | Verified on desktop for audible output | E2 | Spoken response heard in successful desktop tests | CoreS3 playback path untested |
+| Streaming input | Supported | Verified on desktop | E2 | T14: 249 captured/sent chunks, zero drops/warnings; T15.2 direct open-mic stream | No CoreS3 continuous uplink or queue evidence |
+| Streaming output | Supported | Partially verified | E2 | Live audio response streamed to Mac playback | Playback quality/latency on CoreS3 unknown |
+| VAD / turn detection | Supported by automatic activity detection | Partially verified | E2 | T15.1 observed activity start at 19.480 s, activity end at 21.600 s, second activity start at 21.920 s | Silence/false-turn behavior unresolved; device VAD ownership not decided |
+| Session continuity / multi-turn | Supported | Verified for desktop objective with limitations | E2 | User confirmed successful T15.2 multi-turn conversation; T16 reuses this evidence | Echo/false-turn and unsolicited post-turn generation remain; device continuity untested |
+| Interruption / cancellation | API may support interruption; client experiment incomplete | Not verified | E2 implementation/syntax only | T17 added generation/lock/cancellation lifecycle code; no completed acceptance run | No audible barge-in, provider event, stale-frame rejection or device cancellation proof |
+| Reconnect / resumption | Unknown for selected configuration | Unknown | E0 | No qualifying desktop test | Not tested on CoreS3 |
+| Audio formats / framing | Candidate input 16 kHz mono PCM16; output test path declared 24 kHz mono PCM16 | Partially verified | E2 | Desktop capture and local playback used these configured formats | Raw provider output format must be independently validated; device conversion/framing untested |
+| Authentication / transport | Ephemeral token + WSS supported in tested configuration | Partially verified | E2 | Token issuance and desktop Live WSS session succeeded | CoreS3 TLS, certificate validation, time sync, enrollment and token delivery untested |
+| Resource / operational limits | Unknown | Unknown | E0 | No relevant desktop metrics establish device resource limits | Heap, PSRAM, task stacks, CPU, queue occupancy, watchdog and long-run stability untested |
+| Echo cancellation / AEC | Unknown | Unknown | E0 | T15.2 echo/false-turn behavior observed; user had no headphones | No verified AEC behavior or device acoustic-path measurement; resolve CoreS3 microphone/speaker/AEC design |
+
+### 4.1 Mode readiness decision
+
+- **Selected mode:** Native Real-Time Voice for the first Gemini implementation.
+- **Readiness:** Conditional for desktop qualification; **Not Ready** for CoreS3 integration/release.
+- **Required verified capabilities still missing:** device session establishment, CoreS3 WSS/TLS, trusted token delivery, AudioService route operation, correct audio formats, stable silence/turn behavior, interruption/cancellation, reconnect/expiry, device resource profile, and XiaoZhi regression.
+- **Accepted desktop limitation:** T15.2 establishes the desktop multi-turn objective only. It does not clear echo/false-turn or unsolicited post-turn generation.
+- **Pipeline Voice:** remains a separate first-class architecture mode but is not implemented or qualified by this package.
+
+## 5. Architecture and adapter design
+
+- **Common session lifecycle/event mapping:** use the C0.1 common VoiceSession/session contract; provider-specific events map to common session/turn events. Include stable session, turn, sequence and timestamp identity.
+- **Provider transport/protocol boundary:** isolate Gemini message schema, WebSocket handshake, setup-complete, audio framing, VAD/interruption events, turn-complete, goAway/close and reconnect handling inside the Gemini adapter.
+- **Authentication/token lifecycle:** use a minimal trusted issuer. Long-lived provider secret remains server-side. Device receives a short-lived, constrained, preferably one-use ephemeral token; token exists in RAM only and is never logged or persisted.
+- **Audio format conversion:** provider adapter consumes/produces the C0.1 agreed PCM format through AudioService APIs. Conversion/resampling belongs outside time-critical codec operations; do not duplicate codec hardware conversion in the provider.
+- **AudioService route lease and ownership:** AudioService remains sole physical mic reader/speaker writer. Acquire an exclusive route lease before capture/playback; release on close/failure. No provider codec task or second AudioService.
+- **Queue/backpressure strategy:** bounded queues; nonblocking capture callback; explicit drop/backpressure counters; no unbounded task queues. Preserve frame sequence and monotonic timestamps.
+- **Turn identity, event ordering and cancellation:** stale frames must be rejected by session/turn/generation identity. Cancellation invalidates queued output and waits for the in-flight codec-write boundary before acknowledgement. Provider turn completion must not be confused with session completion.
+- **Error mapping/retry behavior:** map authentication, expiry, transport, protocol, quota, setup and provider errors into common errors; retries must not silently create a new logical turn or replay cancelled audio.
+- **Shutdown and cleanup ordering:** stop capture; stop/await sender; cancel/await receiver; drain/cancel playback; invalidate session/turn; release route lease; leave XiaoZhi route selectable and clean.
+- **UI/application-context updates:** marshal UI, display, face and servo updates through the existing Application/app context, not provider callbacks.
+- **Security/logging controls:** redact token, authorization headers, key-bearing URLs, raw token responses and sensitive audio/transcript payloads. Safe diagnostics may include state, error class, session/turn IDs and queue counts.
+- **Deviations from C0/C0.1:** none approved. Any change to route ownership, Native/Pipeline separation, session identity or XiaoZhi coexistence requires a separate architecture decision.
+
+### 5.1 Current C1 source/integration state
+
+- The existing C1 startup retains the existing Application and event loop. Qubito runtime attaches in `hal_bridge::start_xiaozhi_app()` after persisted service selection is loaded and before `app.Initialize()`; do not introduce a second Application.
+- Persisted AI Service configuration is read by `StartConfiguredAIService()`. At the current source assessment, XiaoZhi is the implemented provider adapter; Direct Cloud AI/Local AI Gateway selections fail closed as unsupported until their providers exist.
+- `XiaoZhiProvider` is an observer/control adapter over the existing Application. It does not create a second audio lifecycle and its PCM `sendAudio` path is not a Gemini transport.
+- The preliminary AIService scaffold is not yet a complete C0.1 VoiceSession interface: VoiceMode, explicit audio route lease, capture subscription, PCM playback submission, session/turn/frame metadata and complete cancellation/drain semantics must be integrated.
+- The AudioService C1 patch adds route acquisition/release and external PCM capture/playback APIs, but the semantic findings in §12 must be addressed in the next clean pass before treating the implementation as ready for device validation.
+- The route patch build is compile/image evidence only. No runtime behavior has been validated on CoreS3.
+
+## 6. Test applicability plan and complete historical mapping
+
+The table below maps every historical T01–T39 identifier to PIVF v1.0. Historical status is preserved. Desktop evidence is explicitly scoped to desktop and is never presented as an E4 device pass.
+
+| Historical ID | Historical test | PIVF mapping | Historical status at handoff | Evidence scope / required action |
+|---|---|---|---|---|
+| T01 | Python test environment | U-01, U-14 | Pass | Desktop environment only; record versions |
+| T02 | Gemini API key validation | U-02, U-03, P-GEM-01 | Pass | Desktop REST/SDK key validation; does not validate device auth |
+| T03 | Gemini model discovery | U-04, P-GEM-01 | Pass | Desktop/API enumeration; T25 remains open |
+| T04 | SDK connectivity | U-02, P-GEM-02 | Pass | Desktop SDK connectivity only |
+| T05 | Ephemeral token creation | U-02, P-GEM-03 | Pass for issuance | Desktop issuance demonstrated; token constraints not fully verified |
+| T06 | Live WebSocket connection | RT-01, P-GEM-04 | Pass | Desktop WSS only |
+| T07 | Mac microphone recording | RT-02 | Pass | Desktop capture setup only |
+| T08 | Gemini-generated audio received | RT-03, VO-01 | Pass | Desktop payload received; raw payload format not independently validated |
+| T09 | Local audio playback | RT-04, VO-01 | Pass | Desktop playback confirmed in earlier test; not device playback |
+| T10 | Earlier microphone-to-Gemini test | RT-02, RT-05 | Pass | Finite pre-recorded mic capture sent in paced chunks; not continuous live capture |
+| T11 | D2 recognition of 427 | RT-05, VO-01 | Pass | Desktop content-specific recognition |
+| T12 | D2 contextual response about 427 | RT-07, VO-01 | Pass | Desktop contextual response |
+| T13 | D2 turn completion | RT-05, RT-06 | Pass | Desktop recorded-audio turn |
+| T14 | Concurrent live microphone streaming | RT-02, VO-05, RT-13 | Partial | Mac desktop: 24.80 s, 249 captured/sent, zero drops/warnings, one completed turn; distinct turns and explicit VAD evidence incomplete |
+| T15.1 | VAD/silence diagnostic | RT-05, RT-06, RT-09 | Partial | Mac desktop: 439 captured/sent, zero drops/warnings, one turn, three activity fields; incomplete transcription and no second turn |
+| T15.2 | Direct Real-Time Voice Conversation | RT-01, RT-02, RT-03, RT-07, VO-01, RT-09 | Pass for desktop multi-turn objective, with limitations | User-confirmed desktop multi-turn; echo/false-turn and unsolicited new generation after completed response remain unresolved |
+| T16 | Multiple conversational turns | RT-07 | Pass by accepted reuse of T15.2; not independent | No separate run; do not repeat solely for a new test ID |
+| T17 | Barge-in/interruption | RT-08, U-07, VO-04 | In Progress; no acceptance result | Syntax and implementation experiment only; no confirmed interruption event, audible barge-in or stale-frame acceptance |
+| T18 | Session reconnect | RT-10, U-06 | Not Yet Tested | Desktop and device reconnect behavior required |
+| T19 | Extended session (10–15 minutes) | RT-12, RT-14 | Not Yet Tested | No sustained-session evidence |
+| T20 | Repeatability | RT-12, U-14 | Not Yet Tested | No repeatability series |
+| T21 | Ephemeral-token constraints | U-02, U-10, P-GEM-03 | Partial | Desktop issuance/configuration; full scope and issuer/device trust not verified |
+| T22 | Token expiration | U-03, P-GEM-03 | Not Yet Tested | Expiry/replacement behavior required |
+| T23 | Session lifetime | RT-11, P-GEM-05 | Not Yet Tested | Model/API session duration and renewal behavior unknown |
+| T24 | Failure handling | U-06, U-03, P-GEM-06 | Not Yet Tested | Invalid credentials, rejected setup, quota and server errors need coverage |
+| T25 | API surface/model comparison and lock | U-04, P-GEM-01 | Open decision | Decide between documented Gemini Live 1 and desktop-tested `gemini-3.8-live` legacy Bidi surface; do not mix generations |
+| T26 | CoreS3 WSS/TLS connection | RT-01, U-08, P-GEM-04 | Not Yet Tested | No CoreS3 Gemini connection |
+| T27 | TLS certificate and device time | U-08, U-15, P-GEM-04 | Not Yet Tested | Trust store, time sync, certificate validation and reconnect untested |
+| T28 | Secure device authentication | U-02, U-10, P-GEM-03 | Not Yet Tested | Minimal token issuer, enrollment and device-auth design required |
+| T29 | Microphone PCM capture through AudioService | U-08, RT-02 | Not Yet Tested | C1 source/patch inspection and build are not runtime capture proof |
+| T30 | Continuous CoreS3 microphone uplink | U-09, RT-02, RT-13 | Not Yet Tested | Bounded queue, drop/latency and sustained device uplink evidence required |
+| T31 | Gemini audio downlink parsing | RT-03, U-09, P-GEM-04 | Not Yet Tested | Device protocol parsing and raw format validation required |
+| T32 | Speaker playback through AudioService | U-08, RT-04 | Not Yet Tested | Device PCM playback/resampling and audible output required |
+| T33 | Resource stability | U-09, U-14, RT-14 | Not Yet Tested | Heap, PSRAM, stack, CPU, queues and watchdog on CoreS3 |
+| T34 | Hardware recovery | U-06, U-07, RT-10, RT-11 | Not Yet Tested | Disconnect, token expiry, reconnect and cleanup without reboot |
+| T35 | XiaoZhi coexistence/selectability | U-12, U-13 | Not Yet Tested | No device runtime regression test; existing path must remain first-class |
+| T36 | Audio ownership | U-08, U-09 | Not Yet Tested | Route lease and sole-reader/writer behavior not device-validated |
+| T37 | Session cancellation/stale audio | U-07, RT-08, VO-04 | Not Yet Tested | Per-turn cancellation and stale-frame rejection on device required |
+| T38 | Long-run device stability | RT-12, RT-14, U-14 | Not Yet Tested | Repeated/extended CoreS3 sessions required |
+| T39 | Existing StackChan regression | U-12, U-13, U-15 | Not Yet Tested | Display/face/servo/Wi-Fi/wake-word/XiaoZhi and recovery regression required |
+
+### 6.1 Provider-specific test additions
+
+| ID | Objective | Current status |
+|---|---|---|
+| P-GEM-01 | Lock exact Developer API model, API version, endpoint and compatibility matrix | Open; T25 |
+| P-GEM-02 | Verify SDK/native transport setup-complete and message schema | Desktop pass for tested SDK/API; firmware transport open |
+| P-GEM-03 | Verify ephemeral-token scope, single-use, expiry, issuer authorization, revocation/rotation and no-secret-leak behavior | Partial desktop issuance; issuer/device auth open |
+| P-GEM-04 | Verify Gemini Live WebSocket handshake, TLS, protocol framing, setup-complete, close/goAway and reconnect | Desktop connection pass; CoreS3 not tested |
+| P-GEM-05 | Verify model-specific session duration, session resumption and token renewal | Not Yet Tested |
+| P-GEM-06 | Verify provider-specific errors, quota/rate-limit and retry behavior | Not Yet Tested |
+| P-GEM-07 | Verify exact audio input/output payload formats and event ordering against protocol metadata | Partial; raw response payload format still needs independent validation |
+| P-GEM-08 | Investigate echo/false-turn and unsolicited post-turn generation under controlled acoustic conditions | Open; T15.2 observations |
+
+## 7. Test results and evidence index
+
+| Test | Outcome | Evidence level | Evidence reference | Limitations |
+|---|---|---|---|---|
+| T01–T13 | Pass (historical desktop/API scope) | E1–E2 | `C0.2-provider-feasibility.md` original C0.2-A, D2 and ledger records | See per-test mapping above; not device evidence |
+| T14 | Partial | E2 | `t14_live_mic.py`, `t14-gemini-response.wav` | 249 chunks, zero drops/warnings, 24.80 s, one combined turn; no explicit VAD start/end in output |
+| T15.1 | Partial | E2 | `t15b_vad_silence.py`, `t15b-events.jsonl`, `t15b-gemini-response.wav` | 439 chunks, one turn, incomplete transcription; no second turn |
+| T15.2 | Pass for desktop multi-turn objective, with limitations | E2 | `t15c_direct_voice.py`; later diagnostic `t15c_queue_diag.py` | User confirmed multi-turn; no durable T15.2 log/WAV filename or complete numeric summary recorded; echo/false-turn and unsolicited post-turn generation unresolved |
+| T16 | Pass by reuse | E2 | T15.2 user-confirmed outcome | Not an independent run |
+| T17 | In Progress | E2 implementation/syntax only | `t17_barge_in.py`; `python -m py_compile t17_barge_in.py` | No completed runtime acceptance or interruption metrics |
+| T18–T25 | Not Yet Tested / partial / open as mapped | E0–E2 | C0.2 research and ledger | Desktop API success does not close expiry, lifetime, failure or API-lock decisions |
+| T26–T39 | Not Yet Tested as device behavior | E3 build only for C1 AudioService patch | C1 CI run #52031159831 | A successful firmware build is not a CoreS3 runtime test |
+
+**Evidence handling:** raw T15.x/T17 logs and WAV artifacts were not independently reopened during the C1 entry review. The exact files known from the terminal record are listed above. Where no output filename or numeric metric was recorded, the package says so explicitly rather than inventing one.
+
+## 8. Known issues and risk disposition
+
+| ID | Issue/risk | Impact | Evidence | Mitigation / next action | Release disposition |
+|---|---|---|---|---|---|
+| G-01 | T25 API/model/protocol generation not locked | Wrong endpoint/model/auth combination could make implementation incompatible | C0.2 research; desktop test | Make explicit decision; record exact model, API version, endpoint, auth and SDK | Blocker |
+| G-02 | Ephemeral-token constraints not fully verified | Token could be over-scoped, reusable or expire unexpectedly | T05/T21 desktop | Test constraints/expiry and issuer contract; never persist token | Blocker |
+| G-03 | Device enrollment/auth method not selected | Unauthenticated issuer could mint usable provider tokens | C0.2 security design | Design minimal issuer and device enrollment/auth before firmware credential flow | Blocker |
+| G-04 | CoreS3 WSS/TLS/time/certificate behavior unknown | Connection may fail or trust may be unsafe | No device evidence | Verify trust store, time sync, TLS and reconnect on device | Blocker |
+| G-05 | AudioService capture/playback route semantics need hardening | Competing paths, stale capture or playback, task spin or route leak | C1 source review | Address §12 lifecycle findings before device testing | Blocker |
+| G-06 | Echo/false turns in open-mic desktop use | Unwanted turns and repeated prompts | T15.2; user not wearing headphones | Investigate acoustic path and AEC; define expected behavior | Open product-quality issue |
+| G-07 | Unsolicited new content generated after completed response during silence | Unprompted speech may be unacceptable | T15.2 observation | Reproduce with controlled acoustic isolation and event trace; inspect provider VAD/turn state | Open product-quality issue |
+| G-08 | T17 barge-in not accepted | User cannot rely on interruption/cancellation | T17 implementation only; playback breakup reported | Complete controlled interruption test and stale-frame proof | Blocker if barge-in is claimed |
+| G-09 | Raw output PCM format not independently validated | Wrong resampling/playback assumptions | WAV writer supplied header fields | Validate raw protocol metadata and sample payload | Blocker for device audio integration |
+| G-10 | Device resource/reconnect/long-run evidence absent | Runtime instability/watchdog or memory pressure | No E4 evidence | Measure heap, PSRAM, stacks, queues, CPU and watchdog on CoreS3 | Blocker |
+| G-11 | XiaoZhi/device regression not tested | Existing StackChan behavior could regress | C1 source/build only | Run regression and recovery matrix on device after integration | Blocker |
+
+## 9. Device and regression record
+
+- **Firmware build commit:** `8f7608e2759eb54eaadf434ea0d80c4456fac5a4` (`8f7608e2`)
+- **CI:** run #52031159831, successful clean ESP-IDF 6.1.1 CoreS3 build; firmware image generated and validated.
+- **Image size:** **3,821,600 bytes**.
+- **Application partition:** `0x4f0000`; **26% free** reported by build validation.
+- **Project version:** 1.6.2.
+- **Build environment:** ESP-IDF 6.1.1 container; clean `esp32s3` build; all four pinned XiaoZhi patches applied in order.
+- **Artifact SHA-256:** not included in the retained CI handoff evidence; retrieve from the actual artifact before release provenance is claimed.
+- **CoreS3 device/hardware revision:** target is StackChan/CoreS3; no runtime device test has been performed for this C1 integration.
+- **AudioService capture/playback evidence:** source inspection and clean compile only; no device capture/playback run.
+- **Heap/PSRAM/task stack/CPU/queue/watchdog:** not measured on device.
+- **Multi-turn and silence behavior:** desktop evidence only; known T15.2 anomalies remain.
+- **Cancellation/interruption:** T17 desktop experiment not accepted; device not tested.
+- **Reconnect/failure recovery:** not tested.
+- **XiaoZhi selectable and regression results:** source scaffold preserves existing XiaoZhi adapter/path, but device selection/regression not tested.
+- **Display/face/servo/Wi-Fi/wake-word regression:** not tested in this C1 build.
+- **Flashing:** none. No C1 firmware has been flashed to Qubito.
+
+## 10. Release record
+
+- **Firmware artifact:** CI artifact from run #52031159831; retrieve and checksum before any release.
+- **SHA-256:** not recorded in this handoff.
+- **Source commit:** `8f7608e2759eb54eaadf434ea0d80c4456fac5a4`.
+- **Build command/configuration:** clean ESP-IDF 6.1.1 CoreS3 build via `.github/workflows/qubito-c1-audio-service-build.yml`.
+- **Build provenance:** successful CI run #52031159831; image size and partition margin recorded above.
+- **Credential provisioning:** not yet implemented; no secrets belong in this repository or firmware artifact.
+- **Setup/configuration:** Direct Cloud AI runtime provider is not yet implemented.
+- **Recovery/rollback:** must be explicitly reviewed and verified before flashing.
+- **Known limitations:** see §8 and §12.
+- **Release acceptance exceptions:** none approved.
+
+## 11. Completion decision
+
+- **PIVF gates completed:** qualification and desktop/API evidence are partially established; device integration and release gates remain open.
+- **Universal tests:** T01–T13 desktop/API results as mapped; device-level U-08–U-15 remain open.
+- **Required capability tests:** desktop Native Real-Time Voice and multi-turn objective demonstrated with limitations; CoreS3, interruption, silence robustness, reconnect, resource and regression tests remain open.
+- **Provider-specific tests:** API/model lock, issuer/token lifecycle, session lifetime, errors, raw audio format and device transport remain open or partial.
+- **Release readiness:** **Not Ready**.
+- **Open blockers:** T25 decision; T28 issuer/device auth; CoreS3 WSS/TLS; AudioService lifecycle hardening; verified CoreS3 audio/AEC path; Gemini adapter; cancellation; device resource/reconnect; XiaoZhi regression and recovery.
+- **Accepted limitations:** desktop evidence can be reused only for its demonstrated scope. T15.2 multi-turn pass does not clear echo/false-turn or unsolicited generation anomalies.
+- **Reviewer decision:** hand off to C1 implementation engineer; continue implementation on `qubito-c1-provider-framework`, preserve frozen baselines, and validate incrementally.
+
+## 12. C1 Implementation Handoff Notes
+
+### Green build baseline
+
+The current known-green C1 build baseline is commit **`8f7608e2`** (`8f7608e2759eb54eaadf434ea0d80c4456fac5a4`), CI run **#52031159831**. All four pinned XiaoZhi patches applied, the clean ESP-IDF 6.1.1 CoreS3 build succeeded, and a firmware image was generated and validated:
+- Image size: **3,821,600 bytes**.
+- App partition: `0x4f0000`.
+- Remaining partition space: **26%**.
+- Project version: **1.6.2**.
+
+This is a green compile/image baseline, not device-ready release evidence. Do not change or overwrite the baseline commit or claim runtime success from CI.
+
+### AudioService lifecycle findings to fold into the next clean pass
+
+The latest semantic review of `firmware/patches/xiaozhi-esp32-qubito-audio-route.patch` identified three required follow-ups. These are handoff findings, not edits made in this documentation update:
+
+1. **Start/Stop capture-running event cleanup:** `Stop()` invalidates the external route but does not clear `AS_EVENT_EXTERNAL_AUDIO_CAPTURE_RUNNING`; `Start()` also does not guarantee that the bit is cleared. A stop/restart during an external capture turn can leave the input task waking repeatedly without a valid route. Clear/reset this event bit and external turn state consistently in both lifecycle transitions.
+2. **Explicit capture-turn stop API:** the route API starts a capture turn but has no explicit operation to end that capture turn. `CancelExternalPlayback()` cancels speaker output only; it does not stop microphone capture or clear queued capture frames. Add a lease/session/turn-validated capture-turn end/cancel API that clears the running bit and queued capture data, with defined ordering for turn completion and barge-in.
+3. **Output-task turn validation:** `AudioOutputTask` should validate the task's `turn_id` against the currently active external turn and cancellation state, in addition to route lease/session/playback generation, so stale-turn audio is rejected explicitly.
+
+The next agent should inspect the exact current patch and pinned upstream v2.5.2 source, implement these changes in a clean, reviewable AudioService pass, then rerun the same clean CoreS3 CI. Do not assume these findings have already been fixed.
+
+### Baseline preservation and flashing status
+
+- **B2:** untouched; remains frozen as the validated known-good baseline.
+- **Pilot:** untouched.
+- **Backup A0:** untouched.
+- **Backup A:** untouched; historical Gemini experiment image remains preserved and sensitive.
+- **Device flashing:** none occurred. Qubito was not flashed as part of this work.
+- The old Backup A direct API-key-in-WSS-URL approach and any old credential storage/logging behavior must not be reused.
+- Continue only on `qubito-c1-provider-framework`. This work package does not authorize changes to B2, Pilot, Backup A0 or Backup A.
+
+## 13. Next engineering sequence
+
+1. Review the green build baseline and exact pinned AudioService patch/source.
+2. Fix the three lifecycle findings in a new clean AudioService patch revision; build-check before further work.
+3. Reconcile persisted Direct Cloud AI selection with actual provider runtime startup while retaining the existing Application and XiaoZhi lifecycle.
+4. Complete common VoiceSession/VoiceMode and AudioService PCM route contracts required by C0.1.
+5. Close T25 and T28 decisions: exact Gemini API/model/protocol and minimal trusted token issuer/device authentication.
+6. Implement the Gemini Live provider adapter using the selected API and secure token flow.
+7. Validate the CoreS3 audio path, including actual capture format, AEC/echo behavior, playback conversion, queue bounds and cancellation.
+8. Execute only the missing/invalidated PIVF tests; do not repeat already accepted desktop tests without a specific reason.
+9. Complete CoreS3 device, XiaoZhi regression, recovery and release evidence before any flash.
+
+**Handoff principle:** the framework and desktop feasibility are sufficient to begin engineering. Keep PIVF as the verification discipline that accompanies implementation, not a reason to postpone the Gemini provider.
