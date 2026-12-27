@@ -26,3 +26,30 @@ add_executable(ai_service_test
 target_compile_features(ai_service_test PRIVATE cxx_std_17)
 
 add_test(NAME ai_service_test COMMAND $<TARGET_FILE:ai_service_test>)
+
+add_executable(ai_service_settings_nvs_test
+    ai_service_settings_nvs_test.cpp
+    ../main/ai_service/ai_service_settings.cpp
+    ../main/ai_service/ai_service_model_discovery.cpp
+)
+
+target_include_directories(ai_service_settings_nvs_test PRIVATE
+    nvs_settings_stubs
+    ../main
+)
+
+target_compile_features(ai_service_settings_nvs_test PRIVATE cxx_std_17)
+
+add_test(NAME ai_service_settings_nvs_test COMMAND $<TARGET_FILE:ai_service_settings_nvs_test>)
+
+add_executable(voice_mode_router_test
+    voice_mode_router_test.cpp
+)
+
+target_include_directories(voice_mode_router_test PRIVATE
+    ../main
+)
+
+target_compile_features(voice_mode_router_test PRIVATE cxx_std_17)
+
+add_test(NAME voice_mode_router_test COMMAND $<TARGET_FILE:voice_mode_router_test>)
