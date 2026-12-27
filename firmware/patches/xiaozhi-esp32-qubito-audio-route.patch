@@ -347,18 +347,39 @@ diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
 +    }
 +    if (enable) {
          if (!InitializeAudioEngine()) {
-@@ -707,3 +827,11 @@
+@@ -709,24 +829,32 @@
  void AudioService::EnableVoiceProcessing(bool enable) {
 +    std::lock_guard<std::mutex> route_control_lock(external_route_control_mutex_);
      ESP_LOGD(TAG, "%s voice processing", enable ? "Enabling" : "Disabling");
  
-+    if (enable) {
+     if (enable) {
 +        std::lock_guard<std::mutex> route_lock(audio_queue_mutex_);
 +        if (external_route_lease_ != 0) {
 +            ESP_LOGW(TAG, "Cannot enable voice processing while an external route is leased");
 +            return;
 +        }
 +    }
++    if (enable) {
+         if (!InitializeAudioEngine()) {
+             return;
+         }
+         ResetDecoder();
+         audio_input_need_warmup_ = true;
+         {
+             std::lock_guard<std::mutex> lock(input_resampler_mutex_);
+             if (input_resampler_ != nullptr) {
+                 esp_ae_rate_cvt_reset(input_resampler_);
+             }
+         }
+         audio_engine_->EnableVoiceProcessing(true);
+         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+     } else {
+         if (audio_engine_initialized_) {
+             audio_engine_->EnableVoiceProcessing(false);
+         }
+         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+     }
+ }
 @@ -732,6 +860,14 @@
  }
  
