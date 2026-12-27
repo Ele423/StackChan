@@ -52,7 +52,8 @@ diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
 +    bool SetExternalCaptureTurn(uint32_t lease_id, uint32_t turn_id);
 +    bool PopExternalCapturedPcm(uint32_t lease_id, ExternalAudioFrame& frame);
 +    bool SubmitExternalPcm(uint32_t lease_id, uint32_t session_id, uint32_t turn_id,
-+                           uint32_t sequence, std::vector<int16_t>&& pcm);
++                           uint32_t sequence, uint64_t monotonic_timestamp_us,
++                           std::vector<int16_t>&& pcm);
 +    bool CancelExternalPlayback(uint32_t lease_id, uint32_t session_id, uint32_t turn_id);
 +    uint32_t GetExternalCaptureDropCount() const { return external_capture_drop_count_.load(); }
 +
