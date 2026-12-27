@@ -1,28 +1,8 @@
-diff --git a/main/application.h b/main/application.h
---- a/main/application.h
-+++ b/main/application.h
-@@ -61,6 +61,9 @@
-      */
-     void Initialize();
- 
-+    // Keep the shared Application lifecycle without starting XiaoZhi protocol audio.
-+    void SetExternalServiceMode(bool enabled) { external_service_mode_ = enabled; }
-+
-     /**
-      * Run the main event loop
-      * This function runs in the main task and never returns.
-@@ -149,6 +152,7 @@
-     bool has_server_time_ = false;
-     bool aborted_ = false;
-     bool assets_version_checked_ = false;
-+    bool external_service_mode_ = false;
-     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
-     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
-     int clock_ticks_ = 0;
 diff --git a/main/application.cc b/main/application.cc
+index 9ce55964..d0e27638 100644
 --- a/main/application.cc
 +++ b/main/application.cc
-@@ -290,6 +290,16 @@
+@@ -291,6 +291,24 @@ void Application::HandleNetworkConnectedEvent() {
      ESP_LOGI(TAG, "Network connected");
      auto state = GetDeviceState();
  
@@ -33,20 +13,257 @@ diff --git a/main/application.cc b/main/application.cc
 +        auto display = Board::GetInstance().GetDisplay();
 +        display->UpdateStatusBar(true);
 +        ESP_LOGI(TAG, "External AI service selected; skipping XiaoZhi activation");
++        std::function<void(ExternalAppAction)> handler;
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            handler = external_action_handler_;
++        }
++        if (handler) {
++            handler(ExternalAppAction::kNetworkConnected);
++        }
 +        return;
 +    }
 +
      if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
          // Network is ready, start activation
          SetDeviceState(kDeviceStateActivating);
-@@ -1017,7 +1027,9 @@
+@@ -320,10 +338,21 @@ void Application::HandleNetworkDisconnectedEvent() {
+     if (state == kDeviceStateNotifying) {
+         StopNotification();
+     }
+-    if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+-        state == kDeviceStateSpeaking) {
++    if (external_service_mode_) {
++        std::function<void(ExternalAppAction)> handler;
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            handler = external_action_handler_;
++        }
++        if (handler) {
++            handler(ExternalAppAction::kNetworkDisconnected);
++        }
++    } else if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
++               state == kDeviceStateSpeaking) {
+         ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
+-        protocol_->CloseAudioChannel();
++        if (protocol_) {
++            protocol_->CloseAudioChannel();
++        }
+     }
+ 
+     // Update the status bar immediately to show the network state
+@@ -738,6 +767,44 @@ void Application::RemoveDeviceStateChangeListener(int listener_id) {
+     state_machine_.RemoveStateChangeListener(listener_id);
+ }
+ 
++void Application::SetExternalActionHandler(std::function<void(ExternalAppAction)> handler) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    external_action_handler_ = std::move(handler);
++}
++
++bool Application::AcquireExternalAudioRoute(uint32_t session_id, uint32_t& lease_id,
++                                            ExternalCaptureMode capture_mode) {
++    lease_id = 0;
++    if (!external_service_mode_) {
++        ESP_LOGW(TAG, "Refusing external audio route outside external service mode");
++        return false;
++    }
++    if (protocol_ && protocol_->IsAudioChannelOpened()) {
++        ESP_LOGW(TAG, "Refusing external audio route while XiaoZhi audio channel is open");
++        return false;
++    }
++    if (notify_player_.IsBusy()) {
++        ESP_LOGW(TAG, "Refusing external audio route while notification playback is active");
++        return false;
++    }
++    switch (GetDeviceState()) {
++        case kDeviceStateIdle:
++        case kDeviceStateConnecting:
++        case kDeviceStateListening:
++        case kDeviceStateSpeaking:
++            break;
++        default:
++            ESP_LOGW(TAG, "Refusing external audio route in device state %d",
++                     static_cast<int>(GetDeviceState()));
++            return false;
++    }
++    return audio_service_.AcquireExternalAudioRoute(session_id, lease_id, capture_mode);
++}
++
++bool Application::ReleaseExternalAudioRoute(uint32_t lease_id) {
++    return audio_service_.ReleaseExternalAudioRoute(lease_id);
++}
++
+ void Application::Alert(const char* status, const char* message, const char* emotion,
+                         const std::string_view& sound) {
+     ESP_LOGW(TAG, "Alert [%s] %s: %s", emotion, status, message);
+@@ -787,6 +854,20 @@ void Application::HandleToggleChatEvent() {
+         return;
+     }
+ 
++    if (external_service_mode_) {
++        std::function<void(ExternalAppAction)> handler;
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            handler = external_action_handler_;
++        }
++        if (handler) {
++            handler(ExternalAppAction::kToggleChat);
++        } else {
++            ESP_LOGW(TAG, "External AI service active without a toggle-chat handler");
++        }
++        return;
++    }
++
+     if (!protocol_) {
+         ESP_LOGE(TAG, "Protocol not initialized");
+         return;
+@@ -848,6 +929,20 @@ void Application::HandleStartListeningEvent() {
+         return;
+     }
+ 
++    if (external_service_mode_) {
++        std::function<void(ExternalAppAction)> handler;
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            handler = external_action_handler_;
++        }
++        if (handler) {
++            handler(ExternalAppAction::kStartListening);
++        } else {
++            ESP_LOGW(TAG, "External AI service active without a start-listening handler");
++        }
++        return;
++    }
++
+     if (!protocol_) {
+         ESP_LOGE(TAG, "Protocol not initialized");
+         return;
+@@ -876,6 +971,16 @@ void Application::HandleStopListeningEvent() {
+         audio_service_.EnableAudioTesting(false);
+         SetDeviceState(kDeviceStateWifiConfiguring);
+         return;
++    } else if (external_service_mode_) {
++        std::function<void(ExternalAppAction)> handler;
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            handler = external_action_handler_;
++        }
++        if (handler) {
++            handler(ExternalAppAction::kStopListening);
++        }
++        return;
+     } else if (state == kDeviceStateListening) {
+         if (protocol_) {
+             protocol_->SendStopListening();
+@@ -1007,8 +1112,10 @@ void Application::HandleStateChangedEvent() {
+                 display->SetEmotion(
                      "neutral");  // Then set emotion (wechat mode checks child count)
              }
-             audio_service_.EnableVoiceProcessing(false);
+-            audio_service_.EnableVoiceProcessing(false);
+-            audio_service_.EnableWakeWordDetection(true);
 +            if (!external_service_mode_) {
++                audio_service_.EnableVoiceProcessing(false);
 +                audio_service_.EnableWakeWordDetection(true);
 +            }
--            audio_service_.EnableWakeWordDetection(true);
              break;
          case kDeviceStateConnecting:
              display->SetStatus(Lang::Strings::CONNECTING);
+@@ -1019,6 +1126,10 @@ void Application::HandleStateChangedEvent() {
+             display->SetStatus(Lang::Strings::LISTENING);
+             display->SetEmotion("neutral");
+ 
++            if (external_service_mode_) {
++                break;
++            }
++
+             // Make sure the audio processor is running
+             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
+                 // For auto mode, wait for the playback queue to drain before enabling
+@@ -1037,6 +1148,10 @@ void Application::HandleStateChangedEvent() {
+         case kDeviceStateSpeaking:
+             display->SetStatus(Lang::Strings::SPEAKING);
+ 
++            if (external_service_mode_) {
++                break;
++            }
++
+             if (listening_mode_ != kListeningModeRealtime) {
+                 audio_service_.EnableVoiceProcessing(false);
+                 // Only AFE wake word can be detected in speaking mode
+@@ -1062,7 +1177,7 @@ void Application::HandleStateChangedEvent() {
+ void Application::StartListeningAudio() {
+     // Runs in the main loop, either directly from HandleStateChangedEvent or
+     // deferred via MAIN_EVENT_PLAYBACK_DRAINED once the playback queue drains.
+-    if (GetDeviceState() != kDeviceStateListening) {
++    if (external_service_mode_ || !protocol_ || GetDeviceState() != kDeviceStateListening) {
+         return;
+     }
+ 
+@@ -1166,6 +1281,17 @@ void Application::Schedule(std::function<void()>&& callback) {
+ void Application::AbortSpeaking(AbortReason reason) {
+     ESP_LOGI(TAG, "Abort speaking");
+     aborted_ = true;
++    if (external_service_mode_) {
++        std::function<void(ExternalAppAction)> handler;
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            handler = external_action_handler_;
++        }
++        if (handler) {
++            handler(ExternalAppAction::kAbortSpeaking);
++        }
++        return;
++    }
+     if (protocol_) {
+         protocol_->SendAbortSpeaking(reason);
+     }
+diff --git a/main/application.h b/main/application.h
+index a78f69f3..f41795da 100644
+--- a/main/application.h
++++ b/main/application.h
+@@ -44,6 +44,15 @@ enum AecMode {
+     kAecOnServerSide,
+ };
+ 
++enum class ExternalAppAction {
++    kToggleChat,
++    kStartListening,
++    kStopListening,
++    kAbortSpeaking,
++    kNetworkConnected,
++    kNetworkDisconnected,
++};
++
+ class Application {
+ public:
+     static Application& GetInstance() {
+@@ -61,6 +70,15 @@ public:
+      */
+     void Initialize();
+ 
++    // Keep the shared Application lifecycle without starting XiaoZhi protocol audio.
++    void SetExternalServiceMode(bool enabled) { external_service_mode_ = enabled; }
++    bool IsExternalServiceMode() const { return external_service_mode_; }
++    void SetExternalActionHandler(std::function<void(ExternalAppAction)> handler);
++    bool AcquireExternalAudioRoute(
++        uint32_t session_id, uint32_t& lease_id,
++        ExternalCaptureMode capture_mode = ExternalCaptureMode::kAfeProcessed16k);
++    bool ReleaseExternalAudioRoute(uint32_t lease_id);
++
+     /**
+      * Run the main event loop
+      * This function runs in the main task and never returns.
+@@ -147,10 +165,12 @@ private:
+     std::unique_ptr<Ota> ota_;
+ 
+     std::function<void(const std::string&)> mcp_broadcast_callback_;
++    std::function<void(ExternalAppAction)> external_action_handler_;
+ 
+     bool has_server_time_ = false;
+     bool aborted_ = false;
+     bool assets_version_checked_ = false;
++    bool external_service_mode_ = false;
+     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
+     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+     int clock_ticks_ = 0;

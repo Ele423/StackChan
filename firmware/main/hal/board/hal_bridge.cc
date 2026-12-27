@@ -140,6 +140,10 @@ void start_xiaozhi_app()
     if (service_result != qubito::ai::AIServiceResult::Ok) {
         ESP_LOGE(_tag, "Qubito AI Service is not available for the selected mode: %d",
                  static_cast<int>(service_result));
+        const char* alert_msg = !config_loaded
+                                    ? "AI settings unreadable; open Setup to re-save"
+                                    : "Selected AI service not yet enabled; choose XiaoZhi in Setup";
+        app.Schedule([&app, alert_msg]() { app.Alert("AI Service", alert_msg, "neutral"); });
     }
 
     app.Run();  // This function runs the main event loop and never returns

@@ -7,6 +7,12 @@ on:
     paths:
       - "firmware/**"
       - ".github/workflows/qubito-c1-audio-service-build.yml"
+  pull_request:
+    branches:
+      - qubito-c1-provider-framework
+    paths:
+      - "firmware/**"
+      - ".github/workflows/qubito-c1-audio-service-build.yml"
   workflow_dispatch:
 
 concurrency:
@@ -17,6 +23,20 @@ permissions:
   contents: read
 
 jobs:
+  host-tests:
+    name: Host unit tests (CMake / CTest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out C1 branch
+        uses: actions/checkout@v4
+
+      - name: Build and run host unit tests
+        run: |
+          cmake -S firmware/tests -B build-host-tests
+          cmake --build build-host-tests
+          ctest --test-dir build-host-tests --output-on-failure
+
   audio-service-build:
     name: Apply pinned patches and build CoreS3 firmware
     runs-on: ubuntu-latest
