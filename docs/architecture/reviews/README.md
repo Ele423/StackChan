@@ -62,7 +62,7 @@ This directory contains the independent C1 reviews and the consolidated review d
 10. **Claude PR #5 Review 1** — [`review_C1_PR5_Claude_2026-12-28_Review-1.md`](review_C1_PR5_Claude_2026-12-28_Review-1.md)  
    Read-only implementation review of PR #5 at `a016078c` with local host, token-issuer and sanitizer runs. Confirms spec conformance, requires the sink-error/downlink-exit fix before merge, recommends small fixes for the abort race, model-turn boundary and restart guard, and gives a position on each ChatGPT PR #5 finding. **REQUEST CHANGES / C1 WAIT**.
 
-- **Gemini PR #5 Feedback 1** — [`feedback_C1_PR5_ChatGPT_Claude_2026-12-28_Review-1.md`](feedback_C1_PR5_ChatGPT_Claude_2026-12-28_Review-1.md)
+- **Gemini PR #5 Feedback 1** — [`feedback_C1_PR5_ChatGPT_Claude_2026-12-28_Review-1.md`](feedback_C1_PR5_ChatGPT_Claude_2026-12-28_Review-1.md)  
   Accepts all seven ChatGPT (`PR5-01`–`PR5-06`) and Claude (`C-PR5-01`–`C-PR5-04`) findings and locks the exact, bounded follow-up remediation plan to land in PR #5 before merge. **C1 remains WAIT (do not flash).**
 
 11. **ChatGPT PR #5 Review 2** — [`review_C1_PR5_ChatGPT_2026-12-28_Review-2.md`](review_C1_PR5_ChatGPT_2026-12-28_Review-2.md)  
@@ -71,7 +71,7 @@ This directory contains the independent C1 reviews and the consolidated review d
 12. **Claude PR #5 Review 2** — [`review_C1_PR5_Claude_2026-12-28_Review-2.md`](review_C1_PR5_Claude_2026-12-28_Review-2.md)  
    Review of Gemini PR #5 Feedback 1 and ChatGPT PR #5 Review 2 against the PR #5 source and AudioService route patch. Requires two corrections before coding: split `kStaleSession` by the cancelled-generation floor so a touch-stop race does not fail the session, and never cancel-all for generation 0. Adds a restart alert for shutdown timeouts and positions on ChatGPT R2-01 to R2-06. **C1 remains WAIT; do not merge or flash.**
 
-- **Gemini PR #5 Feedback 2** — [`feedback_C1_PR5_ChatGPT_Claude_2026-12-28_Review-2.md`](feedback_C1_PR5_ChatGPT_Claude_2026-12-28_Review-2.md)
+- **Gemini PR #5 Feedback 2** — [`feedback_C1_PR5_ChatGPT_Claude_2026-12-28_Review-2.md`](feedback_C1_PR5_ChatGPT_Claude_2026-12-28_Review-2.md)  
   Accepts Claude §2.1–§2.3 and ChatGPT R2-01–R2-06, closing pre-fix spec discussion and proceeding directly to PR #5 follow-up implementation. **C1 remains WAIT; do not merge or flash.**
 
 13. **ChatGPT PR #5 Review 3** — [`review_C1_PR5_ChatGPT_2026-12-28_Review-3.md`](review_C1_PR5_ChatGPT_2026-12-28_Review-3.md)  
@@ -80,10 +80,13 @@ This directory contains the independent C1 reviews and the consolidated review d
 14. **Claude PR #5 Review 3** — [`review_C1_PR5_Claude_2026-12-28_Review-3.md`](review_C1_PR5_Claude_2026-12-28_Review-3.md)  
    Review of the PR #5 revision (code commit `2040e0d1`, head `d28a161`) against Gemini PR #5 Feedback 2, with local host, sanitizer and token-issuer runs and CI for both commits. Confirms every Feedback 2 item and all three Claude Review 2 corrections, agrees ChatGPT PR5-R3-01 must be fixed in PR #5 before merge, with a full race analysis (interleaving, code lines, device impact, likelihood, fix and tests; latent in today's firmware), agrees PR5-R3-02 is a wording fix, and notes stale PR provenance and two E4 watch items. **REQUEST CHANGES / C1 WAIT; do not merge or flash.**
 
+15. **ChatGPT PR #5 Review 4** — [`review_C1_PR5_ChatGPT_2026-12-28_Review-4.md`](review_C1_PR5_ChatGPT_2026-12-28_Review-4.md)  
+   Final implementation review of head `c607637a` against Gemini's final PR #5 revision. Confirms the task-exit publication/lifetime race is fixed and tested, accepts the explicitly narrowed internal-heap OOM boundary, and verifies matching green host/ESP-IDF CI plus updated artifact provenance. **APPROVE PR #5 FOR MERGE; overall C1 remains WAIT pending E4 device validation and separate recovery/flash gates.**
+
 ## Current overall disposition
 
-**C1: WAIT (PR #5 implementation review requests changes).** Do not flash Qubito until the identified PR #5 issues are resolved and reviewed, the exact resulting commit passes host tests and ESP-IDF CI, the Step 2 recovery package is archived and verified, and the exact single-slot flash procedure is explicitly approved.
+**PR #5: approved by this technical review for merge as a source change. C1 device readiness: WAIT. Do not flash Qubito.** E4 CoreS3 validation, the Step 2 recovery checkpoint, read-only `otadata` inspection, and explicit owner approval of the exact single-slot flash/rollback procedure remain separate gates.
 
 ## Evidence boundary
 
-These review documents record design and source reviews. They do not, by themselves, establish successful CoreS3 hardware validation, authorize flashing, or imply that proposed remediation has been implemented. Refer to the architecture status and C1 work-package documents for current implementation and test evidence.
+These review documents record design and source reviews. They do not, by themselves, establish successful CoreS3 hardware validation or authorize flashing. Refer to the architecture status and C1 work-package documents for current implementation and test evidence.
