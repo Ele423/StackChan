@@ -92,6 +92,8 @@ private:
     void logResourceTelemetry(const char* phase, std::uint32_t session_id,
                               const SessionMetrics& metrics);
     bool requestSessionStop(bool wait_for_exit, std::uint32_t timeout_ms = 3500);
+    void publishDownlinkExit();
+    void publishSessionExit();
 
     std::shared_ptr<GeminiDownlinkPipeline> activePipeline() const;
 

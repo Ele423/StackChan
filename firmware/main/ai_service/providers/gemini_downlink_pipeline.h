@@ -122,6 +122,16 @@ public:
     void MarkDownlinkExited();
     void MarkSessionExited();
 
+    // PR5-R3-01 / Claude §3.6: Execute external exit publication (e.g., xEventGroupSetBits)
+    // strictly BEFORE marking the task exited under mutex_ so no waiter can destroy the
+    // event group or provider object while publication is still running.
+    void PublishAndMarkDownlinkExited(const std::function<void()>& publish_fn = nullptr);
+    void PublishAndMarkSessionExited(const std::function<void()>& publish_fn = nullptr);
+
+    // Non-latching wait used by startListening() to let a normal prior shutdown finish
+    // without falsely latching shutdown_faulted_ on a brief busy timeout (Claude §3.6).
+    bool WaitForIdle(std::uint32_t timeout_ms);
+
     // Waits up to timeout_ms for downlink task exit. On timeout, latches shutdown_faulted_.
     bool WaitForDownlinkExit(std::uint32_t timeout_ms);
 

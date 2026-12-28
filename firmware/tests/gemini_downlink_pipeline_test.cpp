@@ -822,6 +822,113 @@ int main() {
         stuck_downlink.join();
     }
 
+    // ------------------------------------------------------------------------
+    // 16. PR5-R3-01 / Claude §3.6 & §3.7: Publish-before-mark ordering,
+    //     notify-under-lock heap-destroy stress test (ASan/TSan), and
+    //     non-latching WaitForIdle for startListening()
+    // ------------------------------------------------------------------------
+    {
+        // 16a. Publish-before-mark ordering: waiter MUST remain blocked while exit
+        //      publication (xEventGroupSetBits) is still running, and return ONLY after.
+        SessionLifecycleGate order_gate;
+        check(order_gate.TryBeginSession(), "Order test: start session");
+        order_gate.MarkDownlinkStarted();
+
+        std::mutex pub_m;
+        std::condition_variable pub_cv;
+        bool in_downlink_publish = false;
+        bool release_downlink_publish = false;
+        bool in_session_publish = false;
+        bool release_session_publish = false;
+        std::atomic<bool> waiter_returned{false};
+
+        std::thread waiter([&]() {
+            order_gate.WaitUntilAllExited(5);
+            waiter_returned.store(true);
+        });
+
+        std::thread downlink_worker([&]() {
+            order_gate.PublishAndMarkDownlinkExited([&]() {
+                std::unique_lock<std::mutex> lk(pub_m);
+                in_downlink_publish = true;
+                pub_cv.notify_all();
+                pub_cv.wait(lk, [&]() { return release_downlink_publish; });
+            });
+        });
+
+        std::thread session_worker([&]() {
+            order_gate.PublishAndMarkSessionExited([&]() {
+                std::unique_lock<std::mutex> lk(pub_m);
+                in_session_publish = true;
+                pub_cv.notify_all();
+                pub_cv.wait(lk, [&]() { return release_session_publish; });
+            });
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(pub_m);
+            pub_cv.wait(lk, [&]() { return in_downlink_publish && in_session_publish; });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        check(!waiter_returned.load(),
+              "PR5-R3-01: Waiter stays blocked while both exit publications are still running");
+
+        {
+            std::lock_guard<std::mutex> lk(pub_m);
+            release_downlink_publish = true;
+        }
+        pub_cv.notify_all();
+        downlink_worker.join();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        check(!waiter_returned.load(),
+              "PR5-R3-01: Waiter stays blocked while session exit publication is still running");
+
+        {
+            std::lock_guard<std::mutex> lk(pub_m);
+            release_session_publish = true;
+        }
+        pub_cv.notify_all();
+        session_worker.join();
+        waiter.join();
+        check(waiter_returned.load() && !order_gate.IsAnyTaskActive(),
+              "PR5-R3-01: Waiter returns only after all exit publications complete");
+
+        // 16b. Notify-under-lock stress test (Claude §3.7): destroy heap-allocated gate
+        //      immediately upon WaitUntilAllExited(1) return across 200 iterations (TSan/ASan).
+        for (int iter = 0; iter < 200; ++iter) {
+            auto* g = new SessionLifecycleGate();
+            g->TryBeginSession();
+            g->MarkDownlinkStarted();
+            std::thread worker([g]() {
+                g->PublishAndMarkDownlinkExited();
+                g->PublishAndMarkSessionExited();
+            });
+            g->WaitUntilAllExited(1);
+            delete g;  // Immediately destroys mutex_ and cv_!
+            worker.join();
+        }
+        check(true, "Claude §3.7: 200x notify-under-lock immediate gate destroy stress test clean");
+
+        // 16c. Non-latching WaitForIdle (Claude §3.6 & §3.7):
+        SessionLifecycleGate idle_gate;
+        check(idle_gate.TryBeginSession(), "WaitForIdle test: start session");
+        std::thread brief_worker([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            idle_gate.PublishAndMarkSessionExited();
+        });
+        check(idle_gate.WaitForIdle(500) && !idle_gate.IsShutdownFaulted(),
+              "Claude §3.7: WaitForIdle returns true on timely release without latching fault");
+        brief_worker.join();
+
+        check(idle_gate.TryBeginSession(), "WaitForIdle test: restart cleanly after idle");
+        check(!idle_gate.WaitForIdle(20) && !idle_gate.IsShutdownFaulted(),
+              "Claude §3.7: WaitForIdle timeout returns false and does NOT latch shutdown_faulted_");
+        idle_gate.PublishAndMarkSessionExited();
+        check(idle_gate.CanStartNewSession() && idle_gate.TryBeginSession(),
+              "Claude §3.7: Session restarts cleanly once non-faulted task exits");
+        idle_gate.PublishAndMarkSessionExited();
+    }
+
     std::cout << (failures == 0 ? "All Gemini downlink pipeline tests passed.\n"
                                 : "Gemini downlink pipeline tests failed.\n");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

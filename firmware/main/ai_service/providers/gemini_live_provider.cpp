@@ -246,8 +246,10 @@ AIServiceResult GeminiLiveProvider::startListening() {
     }
 
     if (!lifecycle_gate_.CanStartNewSession()) {
-        xEventGroupWaitBits(session_events_, kEventTaskExited | kEventDownlinkExited, pdFALSE,
-                            pdTRUE, pdMS_TO_TICKS(1500));
+        // PR5-R3-01 / Claude §3.6: Wait on the lifecycle gate with a non-latching wait so
+        // startListening() never observes event bits before the gate transitions to idle and
+        // never falsely latches shutdown_faulted_ on a brief busy timeout.
+        lifecycle_gate_.WaitForIdle(1500);
     }
     if (!lifecycle_gate_.TryBeginSession()) {
         if (lifecycle_gate_.IsShutdownFaulted()) {
@@ -276,8 +278,11 @@ AIServiceResult GeminiLiveProvider::startListening() {
     auto* args = new TaskArgs{this, session_id};
     BaseType_t created = xTaskCreatePinnedToCore(
         [](void* raw) {
-            std::unique_ptr<TaskArgs> task_args(static_cast<TaskArgs*>(raw));
-            task_args->self->runSessionTask(task_args->session_id);
+            auto* task_args = static_cast<TaskArgs*>(raw);
+            GeminiLiveProvider* self = task_args->self;
+            const std::uint32_t sid = task_args->session_id;
+            delete task_args;
+            self->runSessionTask(sid);
             vTaskDelete(nullptr);
         },
         "gemini_live", kSessionTaskStackBytes, args, kSessionTaskPriority, &session_task_handle_,
@@ -285,10 +290,9 @@ AIServiceResult GeminiLiveProvider::startListening() {
     if (created != pdPASS) {
         delete args;
         session_running_.store(false);
-        lifecycle_gate_.MarkSessionExited();
-        xEventGroupSetBits(session_events_, kEventTaskExited);
         ESP_LOGE(TAG, "Failed to create gemini_live session task");
         scheduleAlert("Gemini Live", "Low memory starting session", "warning");
+        publishSessionExit();
         return AIServiceResult::InvalidState;
     }
 
@@ -922,8 +926,24 @@ void GeminiLiveProvider::runDownlinkTask(std::uint32_t session_id) {
 
     (void)session_id;
     downlink_task_handle_ = nullptr;
-    lifecycle_gate_.MarkDownlinkExited();
-    xEventGroupSetBits(session_events_, kEventDownlinkExited);
+    // PR5-R3-01 / Claude §3.6: Publish event bit first, then mark gate exited as final access.
+    publishDownlinkExit();
+}
+
+void GeminiLiveProvider::publishDownlinkExit() {
+    lifecycle_gate_.PublishAndMarkDownlinkExited([this]() {
+        if (session_events_ != nullptr) {
+            xEventGroupSetBits(session_events_, kEventDownlinkExited);
+        }
+    });
+}
+
+void GeminiLiveProvider::publishSessionExit() {
+    lifecycle_gate_.PublishAndMarkSessionExited([this]() {
+        if (session_events_ != nullptr) {
+            xEventGroupSetBits(session_events_, kEventTaskExited);
+        }
+    });
 }
 
 std::shared_ptr<GeminiDownlinkPipeline> GeminiLiveProvider::activePipeline() const {
@@ -1053,8 +1073,8 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
             setState(AIServiceState::Error);
             session_running_.store(false);
             session_task_handle_ = nullptr;
-            lifecycle_gate_.MarkSessionExited();
-            xEventGroupSetBits(session_events_, kEventTaskExited);
+            // PR5-R3-01 / Claude §3.6: Publish event bit first, then mark gate exited as final access.
+            publishSessionExit();
             return;
         }
 
@@ -1085,8 +1105,8 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
                                                           : AIServiceState::Disconnected);
         session_running_.store(false);
         session_task_handle_ = nullptr;
-        lifecycle_gate_.MarkSessionExited();
-        xEventGroupSetBits(session_events_, kEventTaskExited);
+        // PR5-R3-01 / Claude §3.6: Publish event bit first, then mark gate exited as final access.
+        publishSessionExit();
     };
 
     setState(AIServiceState::Connecting);
@@ -1178,16 +1198,18 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
     auto* dl_args = new DownlinkArgs{this, session_id};
     BaseType_t dl_created = xTaskCreatePinnedToCore(
         [](void* raw) {
-            std::unique_ptr<DownlinkArgs> a(static_cast<DownlinkArgs*>(raw));
-            a->self->runDownlinkTask(a->session_id);
+            auto* a = static_cast<DownlinkArgs*>(raw);
+            GeminiLiveProvider* self = a->self;
+            const std::uint32_t sid = a->session_id;
+            delete a;
+            self->runDownlinkTask(sid);
             vTaskDelete(nullptr);
         },
         "gemini_downlink", kDownlinkTaskStackBytes, dl_args, kDownlinkTaskPriority,
         &downlink_task_handle_, kNetworkTaskCore);
     if (dl_created != pdPASS) {
         delete dl_args;
-        lifecycle_gate_.MarkDownlinkExited();
-        xEventGroupSetBits(session_events_, kEventDownlinkExited);
+        publishDownlinkExit();
         ESP_LOGE(TAG, "Failed to create gemini_downlink task");
         emitError("Low memory starting downlink");
         scheduleAlert("Gemini Live", "Low memory starting audio", "warning");

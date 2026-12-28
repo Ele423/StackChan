@@ -161,19 +161,41 @@ void SessionLifecycleGate::MarkDownlinkStarted() {
 }
 
 void SessionLifecycleGate::MarkDownlinkExited() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        downlink_active_ = false;
-    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    downlink_active_ = false;
+    // PR5-R3-01 / Claude §3.6: Notify while holding mutex_ so a waiter returning from
+    // WaitUntilAllExited() cannot destroy cv_ before notify_all() completes.
     cv_.notify_all();
 }
 
 void SessionLifecycleGate::MarkSessionExited() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        session_active_ = false;
-    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    session_active_ = false;
+    // PR5-R3-01 / Claude §3.6: Notify while holding mutex_ so a waiter returning from
+    // WaitUntilAllExited() cannot destroy cv_ before notify_all() completes.
     cv_.notify_all();
+}
+
+void SessionLifecycleGate::PublishAndMarkDownlinkExited(
+    const std::function<void()>& publish_fn) {
+    if (publish_fn) {
+        publish_fn();
+    }
+    MarkDownlinkExited();
+}
+
+void SessionLifecycleGate::PublishAndMarkSessionExited(
+    const std::function<void()>& publish_fn) {
+    if (publish_fn) {
+        publish_fn();
+    }
+    MarkSessionExited();
+}
+
+bool SessionLifecycleGate::WaitForIdle(std::uint32_t timeout_ms) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                        [this]() { return !session_active_ && !downlink_active_; });
 }
 
 bool SessionLifecycleGate::WaitForDownlinkExit(std::uint32_t timeout_ms) {
