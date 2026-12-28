@@ -134,11 +134,31 @@ int main() {
     check(!HasDeviceIssuerCredentials(), "HasDeviceIssuerCredentials is false initially");
     check(db.open_handles.empty(), "no leaked handles after initial load");
 
-    // 2. Reject invalid URLs and long-lived Google API keys (AIza...).
+    // 2. Reject invalid URLs, public HTTP, .local, loopback (C3-04), and Google API keys (AIza...).
     check(!SaveDeviceIssuerCredentials({"ftp://bad.local", "valid-device-token-1234"}),
           "reject non-http(s) issuer URL");
     check(!SaveDeviceIssuerCredentials({"https://issuer.example.com?token=leak", "valid-device-token-1234"}),
           "reject issuer URL with query string");
+    check(!SaveDeviceIssuerCredentials({"http://issuer.example.com:8080", "valid-device-token-1234"}),
+          "reject plain HTTP to public domain");
+    check(!SaveDeviceIssuerCredentials({"http://8.8.8.8:8080", "valid-device-token-1234"}),
+          "reject plain HTTP to public IPv4");
+    check(!SaveDeviceIssuerCredentials({"http://172.32.0.1:8080", "valid-device-token-1234"}),
+          "reject plain HTTP outside RFC 1918 172.16/12 range");
+    check(!SaveDeviceIssuerCredentials({"http://macbook.local:8080", "valid-device-token-1234"}),
+          "reject .local HTTP host (no mDNS on CoreS3, C3-04)");
+    check(!SaveDeviceIssuerCredentials({"https://macbook.local:8443", "valid-device-token-1234"}),
+          "reject .local HTTPS host (no mDNS on CoreS3, C3-04)");
+    check(!SaveDeviceIssuerCredentials({"http://127.0.0.1:8080", "valid-device-token-1234"}),
+          "reject loopback IPv4 HTTP host on device (C3-04)");
+    check(!SaveDeviceIssuerCredentials({"http://localhost:8080", "valid-device-token-1234"}),
+          "reject localhost HTTP host on device (C3-04)");
+    check(IsValidIssuerUrl("http://192.168.1.50:8080") && IsInsecureHttpIssuerUrl("http://192.168.1.50:8080"),
+          "allow RFC 1918 192.168.x.x LAN HTTP and flag as insecure");
+    check(IsValidIssuerUrl("http://10.0.0.5:8080"), "allow RFC 1918 10.x.x.x LAN HTTP");
+    check(IsValidIssuerUrl("http://172.16.4.2:8080"), "allow RFC 1918 172.16-31.x.x LAN HTTP");
+    check(IsValidIssuerUrl("https://issuer.example.run.app") && !IsInsecureHttpIssuerUrl("https://issuer.example.run.app"),
+          "allow HTTPS to public host and mark secure");
     check(!SaveDeviceIssuerCredentials({"https://issuer.example.com", "short"}),
           "reject too-short device token");
     check(!SaveDeviceIssuerCredentials({"https://issuer.example.com", "AIzaSyFakeLongLivedGoogleApiKey12345"}),

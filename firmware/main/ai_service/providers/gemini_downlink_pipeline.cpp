@@ -1,0 +1,627 @@
+#include "gemini_downlink_pipeline.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
+#include <utility>
+
+namespace qubito::ai {
+namespace {
+
+std::uint64_t DefaultClockMs() {
+    using namespace std::chrono;
+    return static_cast<std::uint64_t>(
+        duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+void DefaultSleepMs(std::uint32_t ms) {
+    if (ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
+}
+
+void* DefaultAlloc(std::size_t bytes) { return std::malloc(bytes); }
+void DefaultFree(void* ptr) { std::free(ptr); }
+
+}  // namespace
+
+// ============================================================================
+// GeminiTurnCancellationTracker
+// ============================================================================
+
+GeminiTurnCancellationTracker::GeminiTurnCancellationTracker(std::uint64_t suppress_timeout_ms)
+    : suppress_timeout_ms_(suppress_timeout_ms) {}
+
+void GeminiTurnCancellationTracker::Reset() {
+    next_generation_id_ = 1;
+    active_generation_id_ = 0;
+    cancelled_generation_id_ = 0;
+    state_ = GenerationState::kIdle;
+    suppress_started_ms_ = 0;
+}
+
+std::uint32_t GeminiTurnCancellationTracker::AllocateGenerationId() {
+    std::uint32_t id = next_generation_id_++;
+    if (id == 0) {
+        id = next_generation_id_++;
+    }
+    return id;
+}
+
+std::uint32_t GeminiTurnCancellationTracker::BeginClientGeneration() {
+    active_generation_id_ = AllocateGenerationId();
+    state_ = GenerationState::kOpen;
+    suppress_started_ms_ = 0;
+    return active_generation_id_;
+}
+
+bool GeminiTurnCancellationTracker::OnServerModelTurn(std::uint64_t now_ms,
+                                                      std::uint32_t& out_generation_id) {
+    if (state_ == GenerationState::kIdle) {
+        active_generation_id_ = AllocateGenerationId();
+        state_ = GenerationState::kOpen;
+        out_generation_id = active_generation_id_;
+        return true;
+    }
+
+    if (state_ == GenerationState::kOpen) {
+        if (active_generation_id_ == 0) {
+            active_generation_id_ = AllocateGenerationId();
+        }
+        out_generation_id = active_generation_id_;
+        return true;
+    }
+
+    // kSuppressingCancelled: discard late audio until terminal event or safety timeout (C3-05).
+    if (now_ms >= suppress_started_ms_ &&
+        (now_ms - suppress_started_ms_) >= suppress_timeout_ms_) {
+        active_generation_id_ = AllocateGenerationId();
+        state_ = GenerationState::kOpen;
+        suppress_started_ms_ = 0;
+        out_generation_id = active_generation_id_;
+        return true;
+    }
+
+    out_generation_id = cancelled_generation_id_;
+    return false;
+}
+
+AbortDecision GeminiTurnCancellationTracker::OnLocalAbort(std::uint64_t now_ms) {
+    AbortDecision decision;
+    decision.cancel_local_playback = true;
+
+    if (state_ == GenerationState::kOpen) {
+        cancelled_generation_id_ = active_generation_id_;
+        state_ = GenerationState::kSuppressingCancelled;
+        suppress_started_ms_ = now_ms;
+        decision.armed_suppression = true;
+        decision.cancelled_generation_id = cancelled_generation_id_;
+    } else if (state_ == GenerationState::kSuppressingCancelled) {
+        decision.armed_suppression = true;
+        decision.cancelled_generation_id = cancelled_generation_id_;
+    } else {
+        // Claude §3.1: Generation already closed (e.g., generationComplete/turnComplete
+        // arrived while local audio was still playing). Cancel local audio ONLY; do NOT
+        // arm suppression or the next reply would be silently swallowed.
+        decision.armed_suppression = false;
+        decision.cancelled_generation_id = active_generation_id_;
+    }
+    return decision;
+}
+
+TerminalDecision GeminiTurnCancellationTracker::OnServerTerminalEvent(
+    TerminalEventKind kind, std::uint32_t event_generation_id) {
+    TerminalDecision decision;
+
+    // R3-01: Delayed terminal event from an older generation must never close a newer one.
+    if (event_generation_id != 0 && active_generation_id_ != 0 &&
+        event_generation_id < active_generation_id_) {
+        decision.ignored_stale = true;
+        decision.generation_id = event_generation_id;
+        return decision;
+    }
+
+    decision.generation_id = active_generation_id_;
+    if (kind == TerminalEventKind::kInterrupted) {
+        decision.cancel_local_playback = true;
+        if (active_generation_id_ != 0) {
+            cancelled_generation_id_ = active_generation_id_;
+        }
+    }
+
+    if (state_ != GenerationState::kIdle) {
+        decision.closed_active_generation = true;
+        state_ = GenerationState::kIdle;
+        suppress_started_ms_ = 0;
+    }
+    return decision;
+}
+
+// ============================================================================
+// SplitPcm16Frames
+// ============================================================================
+
+std::vector<std::vector<std::int16_t>> SplitPcm16Frames(
+    const std::vector<std::int16_t>& pcm, std::uint32_t sample_rate_hz,
+    std::uint32_t max_chunk_ms) {
+    std::vector<std::vector<std::int16_t>> chunks;
+    if (pcm.empty() || sample_rate_hz == 0) {
+        return chunks;
+    }
+    const std::uint32_t clamped_ms = std::clamp<std::uint32_t>(max_chunk_ms, 10, 120);
+    const std::size_t max_samples =
+        std::max<std::size_t>(1, (static_cast<std::size_t>(sample_rate_hz) * clamped_ms) / 1000);
+
+    std::size_t offset = 0;
+    while (offset < pcm.size()) {
+        const std::size_t take = std::min(max_samples, pcm.size() - offset);
+        chunks.emplace_back(pcm.begin() + static_cast<std::ptrdiff_t>(offset),
+                            pcm.begin() + static_cast<std::ptrdiff_t>(offset + take));
+        offset += take;
+    }
+    return chunks;
+}
+
+// ============================================================================
+// ManagedByteBuffer
+// ============================================================================
+
+ManagedByteBuffer::ManagedByteBuffer(void* ptr, std::size_t size, FreeFn free_fn)
+    : ptr_(ptr), size_(size), free_fn_(std::move(free_fn)) {}
+
+ManagedByteBuffer::~ManagedByteBuffer() { Reset(); }
+
+ManagedByteBuffer::ManagedByteBuffer(ManagedByteBuffer&& other) noexcept
+    : ptr_(other.ptr_), size_(other.size_), free_fn_(std::move(other.free_fn_)) {
+    other.ptr_ = nullptr;
+    other.size_ = 0;
+}
+
+ManagedByteBuffer& ManagedByteBuffer::operator=(ManagedByteBuffer&& other) noexcept {
+    if (this != &other) {
+        Reset();
+        ptr_ = other.ptr_;
+        size_ = other.size_;
+        free_fn_ = std::move(other.free_fn_);
+        other.ptr_ = nullptr;
+        other.size_ = 0;
+    }
+    return *this;
+}
+
+void ManagedByteBuffer::Reset() {
+    if (ptr_ != nullptr) {
+        if (free_fn_) {
+            free_fn_(ptr_);
+        } else {
+            std::free(ptr_);
+        }
+        ptr_ = nullptr;
+    }
+    size_ = 0;
+}
+
+// ============================================================================
+// GeminiDownlinkPipeline
+// ============================================================================
+
+GeminiDownlinkPipeline::GeminiDownlinkPipeline(PipelineConfig config, ClockMsFn clock_ms,
+                                               SleepMsFn sleep_ms, AllocFn alloc_fn,
+                                               FreeFn free_fn)
+    : config_(config),
+      clock_ms_(clock_ms ? std::move(clock_ms) : ClockMsFn(DefaultClockMs)),
+      sleep_ms_(sleep_ms ? std::move(sleep_ms) : SleepMsFn(DefaultSleepMs)),
+      alloc_fn_(alloc_fn ? std::move(alloc_fn) : AllocFn(DefaultAlloc)),
+      free_fn_(free_fn ? std::move(free_fn) : FreeFn(DefaultFree)) {}
+
+GeminiDownlinkPipeline::~GeminiDownlinkPipeline() {
+    RequestStop();
+    FlushAllAudio();
+    ReleaseSessionPool();
+}
+
+bool GeminiDownlinkPipeline::InitializeSessionPool() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stop_requested_.store(false);
+    cancelled_generation_floor_.store(0);
+    turn_complete_pending_ = false;
+    stream_failed_ = false;
+    stream_failure_reason_.clear();
+    stall_started_ms_ = 0;
+    telemetry_ = PipelineTelemetry{};
+    raw_inbox_.clear();
+    raw_inbox_bytes_ = 0;
+    decoded_queue_.clear();
+    decoded_queue_bytes_ = 0;
+
+    if (session_pool_probe_ != nullptr) {
+        free_fn_(session_pool_probe_);
+        session_pool_probe_ = nullptr;
+    }
+
+    // Verify upfront that the allocator (PSRAM on CoreS3) can satisfy the largest
+    // single frame allocation cleanly; release immediately after verifying or keep
+    // reserved cleanly. Probing max_ws_frame_bytes catches exhausted PSRAM before TLS.
+    const std::size_t probe_bytes =
+        std::min<std::size_t>(config_.max_ws_frame_bytes, config_.max_inbox_bytes);
+    void* probe = alloc_fn_(probe_bytes);
+    if (probe == nullptr) {
+        ++telemetry_.alloc_failures;
+        MarkStreamFailureLocked("Low PSRAM for audio buffers", false, false);
+        return false;
+    }
+    free_fn_(probe);
+    return true;
+}
+
+void GeminiDownlinkPipeline::ReleaseSessionPool() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    raw_inbox_.clear();
+    raw_inbox_bytes_ = 0;
+    decoded_queue_.clear();
+    decoded_queue_bytes_ = 0;
+    if (session_pool_probe_ != nullptr) {
+        free_fn_(session_pool_probe_);
+        session_pool_probe_ = nullptr;
+    }
+}
+
+void GeminiDownlinkPipeline::RequestStop() {
+    stop_requested_.store(true);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+    }
+    inbox_not_empty_cv_.notify_all();
+    inbox_not_full_cv_.notify_all();
+    decoded_not_full_cv_.notify_all();
+    decoded_not_empty_cv_.notify_all();
+}
+
+void GeminiDownlinkPipeline::MarkStreamFailureLocked(const std::string& reason, bool is_stall,
+                                                     bool is_stream_loss) {
+    if (!stream_failed_) {
+        stream_failed_ = true;
+        stream_failure_reason_ = reason;
+    }
+    if (is_stall) {
+        ++telemetry_.stalled_failures;
+    }
+    if (is_stream_loss) {
+        ++telemetry_.stream_loss_failures;
+    }
+    decoded_queue_.clear();
+    decoded_queue_bytes_ = 0;
+    raw_inbox_.clear();
+    raw_inbox_bytes_ = 0;
+    turn_complete_pending_ = false;
+    stop_requested_.store(true);
+}
+
+InboxPushResult GeminiDownlinkPipeline::PushRawFrame(const char* data, std::size_t len) {
+    if (stop_requested_.load()) {
+        return InboxPushResult::kStopped;
+    }
+    if (data == nullptr || len == 0) {
+        return InboxPushResult::kEnqueued;
+    }
+    if (len > config_.max_ws_frame_bytes || len > config_.max_inbox_bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++telemetry_.inbox_drops;
+        MarkStreamFailureLocked("Audio stream lost (oversized WS frame)", false, true);
+        inbox_not_empty_cv_.notify_all();
+        decoded_not_full_cv_.notify_all();
+        return InboxPushResult::kOversized;
+    }
+
+    // Allocate frame buffer outside mutex (PSRAM on CoreS3).
+    void* mem = alloc_fn_(len);
+    if (mem == nullptr) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++telemetry_.alloc_failures;
+        ++telemetry_.inbox_drops;
+        MarkStreamFailureLocked("Audio stream lost (PSRAM OOM)", false, true);
+        inbox_not_empty_cv_.notify_all();
+        return InboxPushResult::kAllocFailed;
+    }
+    std::memcpy(mem, data, len);
+    ManagedByteBuffer frame(mem, len, free_fn_);
+
+    std::unique_lock<std::mutex> lock(mutex_);
+    const std::uint64_t start_ms = clock_ms_();
+    bool counted_wait = false;
+
+    while (!stop_requested_.load() && !stream_failed_ &&
+           (raw_inbox_.size() >= config_.max_inbox_frames ||
+            raw_inbox_bytes_ + len > config_.max_inbox_bytes)) {
+        const std::uint64_t elapsed_ms = clock_ms_() - start_ms;
+        if (elapsed_ms >= config_.inbox_wait_budget_ms) {
+            // R4-02: Receiving frame loss is a stream-integrity failure (may lose control
+            // messages such as turnComplete or goAway). Fail cleanly and flush.
+            ++telemetry_.inbox_drops;
+            telemetry_.inbox_wait_ms += static_cast<std::uint32_t>(elapsed_ms);
+            MarkStreamFailureLocked("Audio stream lost", false, true);
+            lock.unlock();
+            inbox_not_empty_cv_.notify_all();
+            decoded_not_full_cv_.notify_all();
+            decoded_not_empty_cv_.notify_all();
+            return InboxPushResult::kOverflowStreamLost;
+        }
+        if (!counted_wait) {
+            ++telemetry_.inbox_waits;
+            counted_wait = true;
+        }
+        const std::uint32_t remaining =
+            static_cast<std::uint32_t>(config_.inbox_wait_budget_ms - elapsed_ms);
+        const std::uint32_t slice = std::min(config_.inbox_wait_slice_ms, remaining);
+        inbox_not_full_cv_.wait_for(lock, std::chrono::milliseconds(slice));
+    }
+
+    if (counted_wait) {
+        telemetry_.inbox_wait_ms += static_cast<std::uint32_t>(clock_ms_() - start_ms);
+    }
+    if (stop_requested_.load() || stream_failed_) {
+        return InboxPushResult::kStopped;
+    }
+
+    raw_inbox_bytes_ += len;
+    if (raw_inbox_bytes_ > telemetry_.inbox_peak_bytes) {
+        telemetry_.inbox_peak_bytes = raw_inbox_bytes_;
+    }
+    ++telemetry_.inbox_frames_received;
+    raw_inbox_.push_back(std::move(frame));
+    lock.unlock();
+    inbox_not_empty_cv_.notify_one();
+    return InboxPushResult::kEnqueued;
+}
+
+bool GeminiDownlinkPipeline::PopRawFrame(ManagedByteBuffer& out_frame, std::uint32_t wait_ms) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (raw_inbox_.empty() && wait_ms > 0 && !stop_requested_.load() && !stream_failed_) {
+        inbox_not_empty_cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), [this]() {
+            return !raw_inbox_.empty() || stop_requested_.load() || stream_failed_;
+        });
+    }
+    if (raw_inbox_.empty() || stop_requested_.load() || stream_failed_) {
+        return false;
+    }
+    out_frame = std::move(raw_inbox_.front());
+    raw_inbox_.pop_front();
+    raw_inbox_bytes_ = (raw_inbox_bytes_ >= out_frame.size()) ? (raw_inbox_bytes_ - out_frame.size()) : 0;
+    lock.unlock();
+    inbox_not_full_cv_.notify_all();
+    return true;
+}
+
+bool GeminiDownlinkPipeline::PushDecodedFramesWait(std::uint32_t generation_id,
+                                                   std::uint32_t sample_rate_hz,
+                                                   const std::vector<std::int16_t>& pcm,
+                                                   const SinkSubmitFn& drain_sink) {
+    auto chunks = SplitPcm16Frames(pcm, sample_rate_hz, config_.target_chunk_ms);
+    if (chunks.empty()) {
+        return true;
+    }
+
+    for (auto& chunk : chunks) {
+        const std::size_t chunk_bytes = chunk.size() * sizeof(std::int16_t);
+        std::unique_lock<std::mutex> lock(mutex_);
+
+        // C3-02: Wait (do NOT drop) when decoded buffer is full so backpressure propagates
+        // naturally to raw inbox -> OnData 500 ms wait -> TCP flow control.
+        while (!stop_requested_.load() && !stream_failed_ &&
+               generation_id > cancelled_generation_floor_.load() &&
+               decoded_queue_bytes_ + chunk_bytes > config_.max_decoded_bytes) {
+            if (drain_sink) {
+                const std::size_t before_bytes = decoded_queue_bytes_;
+                lock.unlock();
+                if (!DrainDecodedToSink(drain_sink, false)) {
+                    return false;
+                }
+                lock.lock();
+                if (!stop_requested_.load() && !stream_failed_ &&
+                    decoded_queue_bytes_ >= before_bytes) {
+                    lock.unlock();
+                    sleep_ms_(config_.decoded_wait_slice_ms);
+                    lock.lock();
+                }
+            } else {
+                decoded_not_full_cv_.wait_for(
+                    lock, std::chrono::milliseconds(config_.decoded_wait_slice_ms));
+            }
+        }
+
+        if (stop_requested_.load() || stream_failed_ ||
+            generation_id <= cancelled_generation_floor_.load()) {
+            return false;
+        }
+
+        DecodedPcmFrame frame;
+        frame.generation_id = generation_id;
+        frame.sample_rate_hz = sample_rate_hz;
+        frame.pcm = std::move(chunk);
+        decoded_queue_bytes_ += chunk_bytes;
+        if (decoded_queue_bytes_ > telemetry_.decoded_peak_bytes) {
+            telemetry_.decoded_peak_bytes = decoded_queue_bytes_;
+        }
+        decoded_queue_.push_back(std::move(frame));
+        lock.unlock();
+        decoded_not_empty_cv_.notify_one();
+    }
+    return true;
+}
+
+bool GeminiDownlinkPipeline::DrainDecodedToSink(const SinkSubmitFn& submit_fn, bool drain_all) {
+    while (!stop_requested_.load()) {
+        DecodedPcmFrame front;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stream_failed_) {
+                return false;
+            }
+            // Skip any frames already superseded by cancellation floor.
+            const std::uint32_t floor_id = cancelled_generation_floor_.load();
+            while (!decoded_queue_.empty() && decoded_queue_.front().generation_id <= floor_id) {
+                const std::size_t drop_bytes =
+                    decoded_queue_.front().pcm.size() * sizeof(std::int16_t);
+                decoded_queue_bytes_ =
+                    decoded_queue_bytes_ >= drop_bytes ? decoded_queue_bytes_ - drop_bytes : 0;
+                decoded_queue_.pop_front();
+                decoded_not_full_cv_.notify_all();
+            }
+            if (decoded_queue_.empty()) {
+                stall_started_ms_ = 0;
+                return true;
+            }
+            front = std::move(decoded_queue_.front());
+            const std::size_t front_bytes = front.pcm.size() * sizeof(std::int16_t);
+            decoded_queue_bytes_ =
+                decoded_queue_bytes_ >= front_bytes ? decoded_queue_bytes_ - front_bytes : 0;
+            decoded_queue_.pop_front();
+        }
+
+        const std::size_t front_bytes = front.pcm.size() * sizeof(std::int16_t);
+        const auto res = submit_fn(front);
+
+        if (res == SinkWriteResult::kAccepted) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++telemetry_.frames_split_submitted;
+            stall_started_ms_ = 0;
+            decoded_not_full_cv_.notify_all();
+            if (!drain_all) {
+                return true;
+            }
+            continue;
+        }
+
+        if (res == SinkWriteResult::kWouldBlock) {
+            // Re-insert at front only if generation is still valid; otherwise discard.
+            bool stalled = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++telemetry_.sink_would_block_retries;
+                if (front.generation_id > cancelled_generation_floor_.load() &&
+                    !stop_requested_.load() && !stream_failed_) {
+                    decoded_queue_.push_front(std::move(front));
+                    decoded_queue_bytes_ += front_bytes;
+                }
+                const std::uint64_t now_ms = clock_ms_();
+                if (stall_started_ms_ == 0) {
+                    stall_started_ms_ = now_ms;
+                } else if (now_ms >= stall_started_ms_ &&
+                           (now_ms - stall_started_ms_) >= config_.playback_stall_timeout_ms) {
+                    // C3-02 / R3-02: Speaker consumer stalled > 2 s with queued frames.
+                    MarkStreamFailureLocked("Audio playback stalled", true, false);
+                    stalled = true;
+                }
+            }
+            if (stalled) {
+                inbox_not_full_cv_.notify_all();
+                inbox_not_empty_cv_.notify_all();
+                decoded_not_full_cv_.notify_all();
+                return false;
+            }
+            if (!drain_all) {
+                return true;
+            }
+            sleep_ms_(config_.sink_retry_slice_ms);
+            continue;
+        }
+
+        // kClosed or kError from sink: stop draining cleanly.
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            decoded_not_full_cv_.notify_all();
+        }
+        return false;
+    }
+    return false;
+}
+
+void GeminiDownlinkPipeline::FlushGeneration(std::uint32_t cancelled_generation_id) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (cancelled_generation_id > cancelled_generation_floor_.load()) {
+            cancelled_generation_floor_.store(cancelled_generation_id);
+        }
+        auto it = decoded_queue_.begin();
+        while (it != decoded_queue_.end()) {
+            if (it->generation_id <= cancelled_generation_id) {
+                const std::size_t b = it->pcm.size() * sizeof(std::int16_t);
+                decoded_queue_bytes_ = decoded_queue_bytes_ >= b ? decoded_queue_bytes_ - b : 0;
+                it = decoded_queue_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (decoded_queue_.empty()) {
+            stall_started_ms_ = 0;
+        }
+        turn_complete_pending_ = false;
+    }
+    decoded_not_full_cv_.notify_all();
+}
+
+void GeminiDownlinkPipeline::FlushAllAudio() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        decoded_queue_.clear();
+        decoded_queue_bytes_ = 0;
+        raw_inbox_.clear();
+        raw_inbox_bytes_ = 0;
+        stall_started_ms_ = 0;
+        turn_complete_pending_ = false;
+    }
+    inbox_not_full_cv_.notify_all();
+    decoded_not_full_cv_.notify_all();
+}
+
+void GeminiDownlinkPipeline::SetTurnCompletePending(bool pending) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    turn_complete_pending_ = pending;
+}
+
+bool GeminiDownlinkPipeline::IsTurnCompletePending() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return turn_complete_pending_;
+}
+
+bool GeminiDownlinkPipeline::IsReplyPlaybackFinished(bool audio_service_playback_idle) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return turn_complete_pending_ && raw_inbox_.empty() && decoded_queue_.empty() &&
+           audio_service_playback_idle;
+}
+
+bool GeminiDownlinkPipeline::HasStreamFailure() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stream_failed_;
+}
+
+std::string GeminiDownlinkPipeline::StreamFailureReason() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stream_failure_reason_;
+}
+
+bool GeminiDownlinkPipeline::IsInboxEmpty() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return raw_inbox_.empty();
+}
+
+bool GeminiDownlinkPipeline::IsDecodedBufferEmpty() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return decoded_queue_.empty();
+}
+
+std::size_t GeminiDownlinkPipeline::DecodedBufferFreeBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return decoded_queue_bytes_ < config_.max_decoded_bytes
+               ? (config_.max_decoded_bytes - decoded_queue_bytes_)
+               : 0;
+}
+
+PipelineTelemetry GeminiDownlinkPipeline::Telemetry() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return telemetry_;
+}
+
+}  // namespace qubito::ai

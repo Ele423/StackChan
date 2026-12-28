@@ -81,3 +81,21 @@ target_include_directories(gemini_live_protocol_test PRIVATE
 target_compile_features(gemini_live_protocol_test PRIVATE cxx_std_17)
 
 add_test(NAME gemini_live_protocol_test COMMAND $<TARGET_FILE:gemini_live_protocol_test>)
+
+find_package(Threads REQUIRED)
+
+add_executable(gemini_downlink_pipeline_test
+    gemini_downlink_pipeline_test.cpp
+    ../main/ai_service/providers/gemini_downlink_pipeline.cpp
+    ../main/ai_service/providers/gemini_live_protocol.cpp
+)
+
+target_include_directories(gemini_downlink_pipeline_test PRIVATE
+    ../main
+)
+
+target_link_libraries(gemini_downlink_pipeline_test PRIVATE Threads::Threads)
+
+target_compile_features(gemini_downlink_pipeline_test PRIVATE cxx_std_17)
+
+add_test(NAME gemini_downlink_pipeline_test COMMAND $<TARGET_FILE:gemini_downlink_pipeline_test>)

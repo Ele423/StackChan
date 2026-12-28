@@ -9,14 +9,24 @@
 namespace qubito::ai {
 
 constexpr const char* kDefaultGeminiLiveModel = "models/gemini-live-1";
+constexpr const char* kPinnedGeminiLiveWsUrl =
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService."
+    "BidiGenerateContentConstrained";
+constexpr const char* kPinnedGeminiAuthHeaderName = "Authorization";
+constexpr const char* kPinnedGeminiAuthHeaderPrefix = "Token ";
+constexpr std::size_t kMaxIssuerResponseBytes = 4096;
+constexpr std::size_t kMinEphemeralTokenLen = 16;
+constexpr std::size_t kMaxEphemeralTokenLen = 1024;
+constexpr std::size_t kMaxGeminiModelNameLen = 128;
 
 // Ephemeral token grant returned by services/token-issuer POST /v1/gemini/ephemeral-token.
 // Held strictly in RAM for the active session and wiped on teardown.
 struct EphemeralTokenGrant {
     std::string token;
-    std::string ws_url;
-    std::string auth_header_name = "Authorization";
-    std::string auth_header_prefix = "Token ";
+    std::string ws_url = kPinnedGeminiLiveWsUrl;
+    std::string auth_header_name = kPinnedGeminiAuthHeaderName;
+    std::string auth_header_prefix = kPinnedGeminiAuthHeaderPrefix;
     std::string model = kDefaultGeminiLiveModel;
     std::string api_version = "v1beta";
     std::string expire_time;
@@ -42,6 +52,7 @@ struct GeminiAudioChunk {
 struct GeminiServerEvent {
     bool has_setup_complete = false;
     bool has_server_content = false;
+    bool has_model_turn = false;
     bool interrupted = false;
     bool turn_complete = false;
     bool generation_complete = false;

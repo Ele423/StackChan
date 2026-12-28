@@ -685,12 +685,28 @@ std::string BuildTokenIssuerRequestJson(std::string_view voice_name) {
 
 bool ParseTokenIssuerResponse(std::string_view json, EphemeralTokenGrant& out) {
     out = EphemeralTokenGrant{};
+    if (json.empty() || json.size() > kMaxIssuerResponseBytes) {
+        return false;
+    }
+
+    std::string parsed_ws_url;
+    std::string parsed_auth_header_name;
+    std::string parsed_auth_header_prefix;
+    bool has_auth_header_name = false;
+    bool has_auth_header_prefix = false;
+
     JsonScanner scanner(json);
     const bool ok = scanner.ParseObject([&](const std::string& key) -> bool {
         if (key == "token") return scanner.ReadString(out.token);
-        if (key == "wsUrl") return scanner.ReadString(out.ws_url);
-        if (key == "authHeaderName") return scanner.ReadString(out.auth_header_name);
-        if (key == "authHeaderPrefix") return scanner.ReadString(out.auth_header_prefix);
+        if (key == "wsUrl") return scanner.ReadString(parsed_ws_url);
+        if (key == "authHeaderName") {
+            has_auth_header_name = true;
+            return scanner.ReadString(parsed_auth_header_name);
+        }
+        if (key == "authHeaderPrefix") {
+            has_auth_header_prefix = true;
+            return scanner.ReadString(parsed_auth_header_prefix);
+        }
         if (key == "model") return scanner.ReadString(out.model);
         if (key == "apiVersion") return scanner.ReadString(out.api_version);
         if (key == "expireTime") return scanner.ReadString(out.expire_time);
@@ -719,11 +735,45 @@ bool ParseTokenIssuerResponse(std::string_view json, EphemeralTokenGrant& out) {
         out.WipeSecrets();
         return false;
     }
-    if (out.token.empty() || out.ws_url.rfind("wss://", 0) != 0 ||
-        out.auth_header_name.empty() || out.model.empty()) {
+
+    // R2-02 / F4: Validate token length and printable non-whitespace ASCII.
+    const bool token_chars_ok = std::all_of(out.token.begin(), out.token.end(), [](unsigned char ch) {
+        return ch > 0x20 && ch <= 0x7e;
+    });
+    if (out.token.size() < kMinEphemeralTokenLen || out.token.size() > kMaxEphemeralTokenLen ||
+        !token_chars_ok) {
         out.WipeSecrets();
         return false;
     }
+
+    // R2-02 / F4: Exact endpoint allowlist (scheme, host, default port, path;
+    // no userinfo, alternate host, query string, or fragment).
+    if (parsed_ws_url != kPinnedGeminiLiveWsUrl) {
+        out.WipeSecrets();
+        return false;
+    }
+
+    // R2-02 / F4: Auth header contract is fixed in firmware; reject mismatched
+    // issuer header directives and always enforce pinned values.
+    if (has_auth_header_name && parsed_auth_header_name != kPinnedGeminiAuthHeaderName) {
+        out.WipeSecrets();
+        return false;
+    }
+    if (has_auth_header_prefix && parsed_auth_header_prefix != kPinnedGeminiAuthHeaderPrefix) {
+        out.WipeSecrets();
+        return false;
+    }
+
+    if (out.model.empty() || out.model.size() > kMaxGeminiModelNameLen ||
+        out.api_version.size() > 32 || out.expire_time.size() > 64 ||
+        out.new_session_expire_time.size() > 64) {
+        out.WipeSecrets();
+        return false;
+    }
+
+    out.ws_url = kPinnedGeminiLiveWsUrl;
+    out.auth_header_name = kPinnedGeminiAuthHeaderName;
+    out.auth_header_prefix = kPinnedGeminiAuthHeaderPrefix;
     return true;
 }
 
@@ -836,6 +886,7 @@ bool ParseGeminiServerMessage(std::string_view json, GeminiServerEvent& out) {
     };
 
     auto parse_model_turn = [&]() -> bool {
+        out.has_model_turn = true;
         return scanner.ParseObject([&](const std::string& k) -> bool {
             if (k == "parts") {
                 return scanner.ParseArray(parse_part);

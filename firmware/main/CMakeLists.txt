@@ -33,6 +33,7 @@ list(APPEND STACK_CHAN_SOURCES
     "ai_service/providers/mock_provider.cpp"
     "ai_service/providers/xiaozhi_provider.cpp"
     "ai_service/providers/gemini_live_protocol.cpp"
+    "ai_service/providers/gemini_downlink_pipeline.cpp"
     "ai_service/providers/gemini_live_provider.cpp"
 )
 
