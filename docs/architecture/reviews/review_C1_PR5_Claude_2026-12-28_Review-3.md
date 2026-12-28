@@ -8,7 +8,8 @@
 **Base:** `qubito-c1-provider-framework` at `54f1efa2328b5e3e57b396d8b0d5a9d196b74a9b`  
 **Responds to:** [Gemini PR #5 Feedback 2](feedback_C1_PR5_ChatGPT_Claude_2026-12-28_Review-2.md) (the disposition this revision implements) and [ChatGPT PR #5 Review 3](review_C1_PR5_ChatGPT_2026-12-28_Review-3.md)  
 **Review type:** Read-only source review of the revision, plus local host tests, sanitizer runs and a CI check  
-**Disposition:** **REQUEST CHANGES (one small, bounded fix plus provenance). C1 REMAINS WAIT; DO NOT MERGE OR FLASH.**
+**Disposition:** **REQUEST CHANGES (one small, bounded fix plus provenance). C1 REMAINS WAIT; DO NOT MERGE OR FLASH.**  
+**Revision of this review:** §3 expanded with the full race analysis at the owner's request (same day).
 
 ---
 
@@ -16,7 +17,7 @@
 
 The revision implements every item Gemini's Feedback 2 promised. It also closes all three corrections from Claude PR #5 Review 2: the `kStaleSession` split, no cancel-all for generation 0, and the restart alert after a shutdown timeout. The code is in much better shape than `a016078`, and CI passes on both `2040e0d` and the final head `d28a161`.
 
-ChatGPT Review 3 found one real object-lifetime race in the task-exit order (PR5-R3-01). I missed it in my first pass over this revision. I have since confirmed it against the source and agree that it should be fixed before merge. The fix is a reorder of two lines on each exit path, plus one small adjustment in `startListening` (§3).
+ChatGPT Review 3 found one real object-lifetime race in the task-exit order (PR5-R3-01). I missed it in my first pass over this revision. I have since traced it through the source, and §3 gives the full details: which tasks, the exact interleaving, the code lines, what happens on the device, how likely it is, the fix and the tests. It cannot be triggered by today's firmware, but it should be fixed in PR #5 before merge. The fix is a reorder on each exit path, notifying under the gate's lock, and a non-latching wait in `startListening`.
 
 The rest is non-blocking: narrowing the memory-failure wording (§4), refreshing the PR description (§5.1), and two items to watch during on-device validation (§5.2, §5.3).
 
@@ -31,7 +32,7 @@ The PR #5-versus-follow-up question raised after Claude PR #5 Review 1 **no long
 | 1. `turn_id` bound to generation; `kStaleSession` split | **Closed.** `sink_submit` passes `frame.generation_id` as the AudioService `turn_id`. It drops cancelled generations before calling AudioService (pre-check). On `kStaleSession` it re-checks `IsGenerationCancelled()`: a cancelled generation is a quiet `kDroppedCancelled`, otherwise `kClosed`, which fails the session with "Audio playback route closed". `kUnsupportedFormat` gives "Audio playback sink error". `kClosed` after `RequestStop()` exits quietly. The pipeline floor is raised (`FlushGeneration`) before `CancelExternalPlayback`, so the post-check sees the raised floor. Host tests cover both race windows. |
 | 2. No cancel-all for generation 0 | **Closed.** Both the local abort and the server `interrupted` path skip `CancelExternalPlayback` when the generation is 0. Turn 0 now appears only in teardown after the downlink join. |
 | 3. One-frame PSRAM split; headroom check; OOM tests | **Closed.** `PushDecodedFramesWait` allocates one ≤ 60 ms `ManagedPcmBuffer` at a time, with no temporary vector-of-vectors. `InitializeSessionPool` refuses a session below 1,536 KiB of free PSRAM; it is documented as an admission check, not a reservation. Allocation-failure tests cover the inbox and decoded boundaries, and the tests confirm zero live allocations after destruction. |
-| 4. Fail-closed shutdown and restart alert | **Closed, with the race in §3.** `SessionLifecycleGate` latches `shutdown_faulted_` on a 3 s downlink-join timeout. The route and pipeline are kept, `connect`, `startListening`, `sendAudio`, `sendText` and `abortConversation` are refused, and the user sees "Audio stuck — please restart Qubito". The destructor waits 12 s (past the 10 s HTTP timeout), then waits until both tasks exit. `requestSessionStop(true, …)` is called only from the destructor, so a normal user stop cannot latch the fault. |
+| 4. Fail-closed shutdown and restart alert | **Closed, with the latent race in §3.** `SessionLifecycleGate` latches `shutdown_faulted_` on a 3 s downlink-join timeout. The route and pipeline are kept, `connect`, `startListening`, `sendAudio`, `sendText` and `abortConversation` are refused, and the user sees "Audio stuck — please restart Qubito". The destructor waits 12 s (past the 10 s HTTP timeout), then waits until both tasks exit. `requestSessionStop(true, …)` is called only from the destructor, so a normal user stop cannot latch the fault. |
 | 5. Max-frame telemetry before rejection | **Closed.** `inbox_max_frame_bytes` is recorded before the oversize check, and `inbox_oversized_rejections` is counted. |
 | 6. Provenance in work package and PR description | **Partly closed.** The work package records `2040e0d` and its CI run. The PR description has not been refreshed (§5.1). |
 | From Feedback 1: downlink exit ends the session | **Closed.** Both the setup wait and the main session loop watch `kEventDownlinkExited`. An exit that is not caused by a stop ends the session with "Audio playback task stopped". |
@@ -40,25 +41,109 @@ The PR #5-versus-follow-up question raised after Claude PR #5 Review 1 **no long
 
 Also checked: the AudioService lease is acquired before the downlink task starts, so the `lease == 0` pre-check in `sink_submit` cannot cause a false route failure at session start. The tracker is reset at each session start, and the AudioService cancel floor is reset when the route is released, so generation-based turn IDs stay monotonic within a session.
 
-## 3. Position on ChatGPT PR5-R3-01 — task-exit publication order
+## 3. Position on ChatGPT PR5-R3-01 — task-exit publication order (full details)
 
-**Agree. High severity, merge blocker. The fix is small.**
+**Agree. Fix it in PR #5 before merge. The defect is real, but the current firmware has no path that triggers it, so it does not by itself make flashing unsafe (§3.5).**
 
-On each task-exit path the code calls `lifecycle_gate_.Mark…Exited()` and only then `xEventGroupSetBits(session_events_, …)`. The destructor waits on the gate, not on the event bits, and then calls `vEventGroupDelete(session_events_)`. A task that has just marked itself exited can therefore still be about to write to an event group that the destructor is deleting.
+### 3.1 What the code does
 
-This is reachable: `ai_service_factory.cpp` returns the provider as a `std::unique_ptr`, so it is destroyed when the provider is replaced. The window is small, but the outcome is a use-after-free in a FreeRTOS object.
+Two FreeRTOS tasks run on behalf of `GeminiLiveProvider`:
 
-Paths that matter, by line in `gemini_live_provider.cpp` at `2040e0d`:
+- `gemini_live`: the session task. It runs `runSessionTask()` and its `cleanup()` lambda.
+- `gemini_downlink`: the playback task. It runs `runDownlinkTask()`.
 
-- **Downlink task exit** (~925): the destructor can run concurrently. **Must reorder.**
-- **Session cleanup, normal exit** (~1088) and **timeout exit** (~1056): the destructor can run concurrently. **Must reorder.**
-- **Session-task creation failure in `startListening`** (~288) and **downlink creation failure inside the session task** (~1189): the owning thread is still running, so these cannot race with the destructor. Reorder them anyway, so every path follows the same rule.
+Each task tells the rest of the provider that it has finished in two ways:
 
-After `run…Task()` returns, the FreeRTOS wrappers touch only their own heap arguments, never `self`, so the gate mark can safely be the task's last access to provider state once it comes after the event publication.
+1. through the `SessionLifecycleGate` (`lifecycle_gate_.MarkSessionExited()` / `MarkDownlinkExited()`), which waiters observe through its mutex and condition variable;
+2. through the FreeRTOS event group `session_events_` (`xEventGroupSetBits(…, kEventTaskExited)` / `kEventDownlinkExited`).
 
-**One addition to ChatGPT's correction.** After the reorder, `startListening` can briefly see both exit bits set before the gate has been updated. `TryBeginSession()` would then fail and log "Previous Gemini session still shutting down" for no real reason. In `startListening`, wait on the gate rather than on the event bits, using a wait that **does not latch** `shutdown_faulted_`. Do not reuse `WaitForAllExited()` there, because a 1.5 s timeout during a slow token mint would then wrongly latch the restart-required fault.
+Every exit path does (1) first and (2) second. The locations in `firmware/main/ai_service/providers/gemini_live_provider.cpp` at `2040e0d` are:
 
-**Test.** Add a host test that makes a waiter on the gate observe exit only after the exit event has been published. One simple way is a small helper that publishes and then marks, called on every exit path, with an injectable publish step in the test.
+| Path | Lines | Code |
+|---|---|---|
+| Downlink task, normal exit | ~924–926 | `downlink_task_handle_ = nullptr;` → `MarkDownlinkExited();` → `xEventGroupSetBits(session_events_, kEventDownlinkExited);` |
+| Session task, downlink-join timeout (fault latched) | ~1055–1057 | `session_task_handle_ = nullptr;` → `MarkSessionExited();` → `xEventGroupSetBits(session_events_, kEventTaskExited);` → `return;` |
+| Session task, normal cleanup | ~1087–1089 | same order as above, at the end of `cleanup()` |
+| `startListening`, session-task creation failed | ~288–289 | `MarkSessionExited();` → `xEventGroupSetBits(…, kEventTaskExited);` |
+| Session task, downlink-task creation failed | ~1189–1190 | `MarkDownlinkExited();` → `xEventGroupSetBits(…, kEventDownlinkExited);` |
+
+The destructor (~78–93) waits only on the gate, then deletes the event group:
+
+```cpp
+if (!requestSessionStop(true, kHttpTimeoutMs + 2000)) {   // gate.WaitForAllExited(12 s)
+    lifecycle_gate_.WaitUntilAllExited(50);               // gate, 50 ms slices, no limit
+}
+if (session_events_ != nullptr) {
+    vEventGroupDelete(session_events_);
+    session_events_ = nullptr;
+}
+// ... then the members, including lifecycle_gate_ and the pipeline, are destroyed
+```
+
+### 3.2 The interleaving that goes wrong
+
+Take the downlink task as an example. The session task is the same with `kEventTaskExited`.
+
+| Step | `gemini_downlink` task | Thread running `~GeminiLiveProvider()` |
+|---|---|---|
+| 1 | | Calls `requestSessionStop(true, 12000)`, which sets stop and waits on the gate. |
+| 2 | Sees stop, leaves its loop. | |
+| 3 | `MarkDownlinkExited()`: sets `downlink_active_ = false`, unlocks the gate mutex, calls `cv_.notify_all()`. | |
+| 4 | Is pre-empted here (higher-priority task, tick or the other core). | Wakes, sees both tasks exited, returns `true`. |
+| 5 | | `vEventGroupDelete(session_events_)` frees the event group. The provider's members are destroyed and its memory freed. |
+| 6 | Resumes and calls `xEventGroupSetBits(session_events_, …)`. | |
+
+At step 6 the task uses an event group that no longer exists. It also reads the `session_events_` member from a provider object that has been freed. Both tasks run on Core 0 at priority 4, alongside other tasks of equal or higher priority, and the destructor may run on either core. A pre-emption or time-slice switch at step 4 is ordinary scheduling, not an exotic case.
+
+**Same pattern inside the gate itself.** `MarkDownlinkExited()` and `MarkSessionExited()` release the mutex and *then* call `cv_.notify_all()`. `WaitUntilAllExited()` wakes every 50 ms on its own. It can see the flag cleared in the gap between the unlock and the notify, return, and let the destructor destroy `lifecycle_gate_`. The task then calls `notify_all()` on a destroyed condition variable. Reordering the event bit alone does not close this gap.
+
+### 3.3 What happens on the device
+
+`xEventGroupSetBits()` on a freed event group reads and writes freed heap memory: the bit field and the list of tasks waiting on the group. Depending on what has reused that memory, the outcome is one of:
+
+- a `LoadProhibited` / `StoreProhibited` panic and reboot;
+- a FreeRTOS assert and reboot;
+- silent heap corruption that shows up later as an unrelated crash.
+
+The condition-variable case has similar outcomes. None of these affects the flash layout or the OTA slots. The failure is a runtime crash, not a bricking risk.
+
+### 3.4 How likely it is today
+
+In the current firmware, the provider is destroyed in only two places:
+
+1. In `ai_service_runtime.cpp`, `service.reset()` is called when `initialize()` or `connect()` fails. Neither call starts a session task (only `startListening()` does), so no task can be exiting then.
+2. The static `std::unique_ptr` in `active_service()` is destroyed at program exit. On ESP32, a restart does not run static destructors.
+
+So **no current path destroys the provider while its tasks are alive**, and the race cannot happen in today's flows. I overstated this in the first version of this review, where I said it was reachable on a provider switch. There is no runtime provider switch in this code.
+
+It becomes reachable as soon as a later change stops or replaces the active service at runtime, for example switching between XiaoZhi and Gemini from Setup without a reboot. That is a natural next step for this project. Fixing it now is cheap, and it is exactly what PR5-04's fail-closed lifetime guarantee claims to provide.
+
+### 3.5 Severity
+
+- **Merge:** fix in PR #5. The change is a few lines, and the PR's own lifetime claim is not true without it.
+- **Flash safety:** not a blocker by itself, because nothing in the current firmware triggers it. It does not change the WAIT verdict, which rests on the merge gate and the Step 2 recovery package (§8).
+
+### 3.6 Proposed fix
+
+1. **Publish the event bit first, and make the gate mark the task's last access to provider state.** On every path in the table in §3.1:
+
+   ```cpp
+   xEventGroupSetBits(session_events_, kEventDownlinkExited);   // or kEventTaskExited
+   lifecycle_gate_.MarkDownlinkExited();                        // or MarkSessionExited(); nothing after this
+   ```
+
+   Nothing in the task may touch `this` after the mark. That already holds: after `run…Task()` returns, the FreeRTOS wrappers only free their own heap arguments and call `vTaskDelete(nullptr)`. A small private helper, for example `publishDownlinkExit()` / `publishSessionExit()`, keeps all five paths consistent.
+
+2. **Notify while holding the gate mutex.** In `MarkDownlinkExited()` and `MarkSessionExited()`, call `cv_.notify_all()` before the `lock_guard` goes out of scope. A waiter then cannot return until the mutex is released, so the marking thread never touches the gate after a waiter has returned.
+
+3. **Change `startListening` to wait on the gate, without latching.** After step 1, `startListening` can see both exit bits set before the gate is updated. `TryBeginSession()` then fails and logs "Previous Gemini session still shutting down" when there is no real problem. `startListening` should wait on the gate instead, with a wait that does **not** latch `shutdown_faulted_` (for example a new `WaitForIdle(timeout_ms)` that returns `false` on timeout and changes nothing else). Do not reuse `WaitForAllExited()` there, because a 1.5 s timeout during a slow token mint would wrongly latch the restart-required fault.
+
+### 3.7 How to test it
+
+- **Order of publication (host):** move the exit sequence into a small testable helper that takes the publish step as a function. In the test, the publish step blocks until released while another thread waits on the gate. Assert that the waiter is still waiting while publication is blocked, and returns only after it completes. With the current order, this test fails.
+- **Notify under lock (host):** stress test with many iterations. A waiter thread repeatedly calls `WaitUntilAllExited(1)` and destroys a heap-allocated gate as soon as it returns, while another thread calls `Mark…Exited()`. Run it under ThreadSanitizer and AddressSanitizer: the current code can report a use-after-free on the condition variable, and the fixed code should be clean.
+- **Restart wait (host):** a gate marked busy then released after 100 ms. `WaitForIdle(1500)` returns `true` and `IsShutdownFaulted()` stays `false`. A gate that never releases makes `WaitForIdle(100)` return `false` with `IsShutdownFaulted()` still `false`.
+- **Device (E4, optional):** if a later change adds a runtime service switch, test switching repeatedly during and just after a reply.
 
 ## 4. Position on ChatGPT PR5-R3-02 — internal-heap allocation failures
 
@@ -114,7 +199,7 @@ ChatGPT Review 3 saw the `2040e0d` CoreS3 build still in progress. It has since 
 
 | Item | Claude position |
 |---|---|
-| ChatGPT PR5-R3-01 (exit publication order) | **Agree, merge blocker.** Reorder all exit paths; use a non-latching gate wait in `startListening` (§3). |
+| ChatGPT PR5-R3-01 (exit publication order) | **Agree; fix in PR #5 before merge.** Latent today, not a flash blocker by itself. Publish the event bit before the gate mark on all five paths, notify under the gate lock, and use a non-latching gate wait in `startListening` (§3). |
 | ChatGPT PR5-R3-02 (internal-heap failures) | **Agree, non-blocking.** Narrow the guarantee: internal-heap OOM aborts and reboots (§4). |
 | ChatGPT R2-06 / Feedback 2 item 6 (provenance) | **Agree, still open.** Refresh the PR description against the final head (§5.1). |
 | Barge-in tail (§5.2) | **New, non-blocking.** E4 listening item. |
@@ -125,7 +210,7 @@ ChatGPT Review 3 saw the `2040e0d` CoreS3 build still in progress. It has since 
 
 Before merge:
 
-1. Apply the §3 reorder on every exit path, change `startListening` to a non-latching gate wait, and add the ordering test.
+1. Apply the §3.6 fix (event bit before gate mark on all five paths, notify under the gate lock, non-latching wait in `startListening`) and add the §3.7 tests.
 2. Narrow the memory-failure wording in the work package (§4).
 3. Get green host tests and a green ESP-IDF 6.1.1 CoreS3 build on the exact final commit.
 4. Refresh the work package and the PR description against that commit and its CI run.

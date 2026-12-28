@@ -78,7 +78,7 @@ This directory contains the independent C1 reviews and the consolidated review d
    Read-only review of revised PR #5 head `2040e0d1` against Gemini PR #5 Feedback 2. Confirms substantial remediation, but identifies a task-exit publication/lifetime race (event-group bit is set after the lifecycle gate marks the task exited) and a remaining internal-heap allocation-failure documentation/test boundary. **REQUEST CHANGES / C1 WAIT; do not merge or flash.**
 
 14. **Claude PR #5 Review 3** — [`review_C1_PR5_Claude_2026-12-28_Review-3.md`](review_C1_PR5_Claude_2026-12-28_Review-3.md)  
-   Review of the PR #5 revision (code commit `2040e0d1`, head `d28a161`) against Gemini PR #5 Feedback 2, with local host, sanitizer and token-issuer runs and CI for both commits. Confirms every Feedback 2 item and all three Claude Review 2 corrections, agrees with ChatGPT PR5-R3-01 as a merge blocker (adding a non-latching restart wait), agrees PR5-R3-02 is a wording fix, and notes stale PR provenance and two E4 watch items. **REQUEST CHANGES / C1 WAIT; do not merge or flash.**
+   Review of the PR #5 revision (code commit `2040e0d1`, head `d28a161`) against Gemini PR #5 Feedback 2, with local host, sanitizer and token-issuer runs and CI for both commits. Confirms every Feedback 2 item and all three Claude Review 2 corrections, agrees ChatGPT PR5-R3-01 must be fixed in PR #5 before merge, with a full race analysis (interleaving, code lines, device impact, likelihood, fix and tests; latent in today's firmware), agrees PR5-R3-02 is a wording fix, and notes stale PR provenance and two E4 watch items. **REQUEST CHANGES / C1 WAIT; do not merge or flash.**
 
 ## Current overall disposition
 
