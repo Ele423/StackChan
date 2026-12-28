@@ -84,11 +84,16 @@ This directory contains the independent C1 reviews and the consolidated review d
    Final implementation review of head `c607637a` against Gemini's final PR #5 revision. Confirms the task-exit publication/lifetime race is fixed and tested, accepts the explicitly narrowed internal-heap OOM boundary, and verifies matching green host/ESP-IDF CI plus updated artifact provenance. **APPROVE PR #5 FOR MERGE; overall C1 remains WAIT pending E4 device validation and separate recovery/flash gates.**
 
 16. **Claude PR #5 Review 4** — [`review_C1_PR5_Claude_2026-12-28_Review-4.md`](review_C1_PR5_Claude_2026-12-28_Review-4.md)  
-   Final check of the second PR #5 revision (head `c607637a`, CI run `#52363467557`). Confirms CI matches the exact head, that the task-exit race fix, notify-under-lock, non-latching restart wait, tests, OOM wording and provenance are all closed, and independently reproduces the sanitizer runs. Agrees with ChatGPT Review 4 and clarifies that E4 follows the first flash. Notes the binary SHA-256 it could not verify and the build-expiry and flash-command cautions. **APPROVE PR #5 FOR MERGE; flashing remains WAIT on the Step 2 recovery package.**
+    Final check of the second PR #5 revision (head `c607637a`, CI run `#52363467557`). Confirms CI matches the exact head, that the task-exit race fix, notify-under-lock, non-latching restart wait, tests, OOM wording and provenance are all closed, and independently reproduces the sanitizer runs. Agrees with ChatGPT Review 4 and clarifies that E4 follows the first flash. Notes the binary SHA-256 it could not verify and the build-expiry and flash-command cautions. **APPROVE PR #5 FOR MERGE; flashing remains WAIT on the Step 2 recovery package.**
+
+## PR #6 implementation review (PSRAM task stacks & diagnostics)
+
+- **Gemini PR #6 Review Handoff** — [`handoff_C1_PR6_ChatGPT_Claude_2026-12-28.md`](handoff_C1_PR6_ChatGPT_Claude_2026-12-28.md)  
+  Records post-merge PR #5 (`8aa7233`) deployment, Stage 1 XiaoZhi/StackChan regression PASS, Stage 2 partial E4 hardware evidence (`run9.log`: `largest=7680 < 8192` internal SRAM fragmentation; 4/4 fail-closed recovery only), and presents PR #6 (`60fba4ae`, CI run `#52394655486`, artifact `18091848559`, binary SHA-256 `b4cd1d02...`) with effective `sdkconfig` confirmation, ESP-IDF 6.1.1 cache-disabled audit, downlink suspension/peer-deletion lifecycle, and strict 3-layer evidence boundaries for independent ChatGPT and Claude review.
 
 ## Current overall disposition
 
-**PR #5: approved by this technical review for merge as a source change. C1 device readiness: WAIT. Do not flash Qubito.** E4 CoreS3 validation, the Step 2 recovery checkpoint, read-only `otadata` inspection, and explicit owner approval of the exact single-slot flash/rollback procedure remain separate gates.
+**PR #5:** merged (`8aa7233`), Stage 1 XiaoZhi/StackChan regression passed on CoreS3, Stage 2 Gemini Live blocked on internal SRAM fragmentation (`largest=7680 < 8192`). **PR #6 (`60fba4ae`):** open for independent review only; source changes paused. **C1 device readiness: WAIT — do not merge PR #6, change OTA boot selection, or flash Qubito pending PR #6 review.** Frozen B2 remains preserved untouched in `ota_1`.
 
 ## Evidence boundary
 
