@@ -227,6 +227,12 @@ void SessionLifecycleGate::WaitUntilAllExited(std::uint32_t poll_slice_ms) {
     }
 }
 
+void SessionLifecycleGate::LatchShutdownFault() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    shutdown_faulted_ = true;
+    cv_.notify_all();
+}
+
 bool SessionLifecycleGate::IsShutdownFaulted() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return shutdown_faulted_;
@@ -240,6 +246,63 @@ bool SessionLifecycleGate::IsAnyTaskActive() const {
 bool SessionLifecycleGate::CanStartNewSession() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return !shutdown_faulted_ && !session_active_ && !downlink_active_;
+}
+
+TaskCreateFailureKind ClassifyTaskCreateFailure(std::size_t requested_stack_bytes,
+                                                std::size_t tcb_internal_bytes,
+                                                bool stack_in_psram,
+                                                const MemoryDiagnostics& mem) {
+    if (stack_in_psram) {
+        if (mem.largest_psram < requested_stack_bytes) {
+            return TaskCreateFailureKind::kPsramStackExhausted;
+        }
+        if (mem.largest_internal < tcb_internal_bytes) {
+            return TaskCreateFailureKind::kInternalTcbExhausted;
+        }
+        return TaskCreateFailureKind::kUnknownOrFragmentation;
+    }
+    if (mem.largest_internal < requested_stack_bytes) {
+        return TaskCreateFailureKind::kInternalStackExhausted;
+    }
+    return TaskCreateFailureKind::kUnknownOrFragmentation;
+}
+
+const char* TaskCreateFailureKindName(TaskCreateFailureKind kind) {
+    switch (kind) {
+        case TaskCreateFailureKind::kPsramStackExhausted:
+            return "psram_stack_exhausted";
+        case TaskCreateFailureKind::kInternalStackExhausted:
+            return "internal_stack_exhausted";
+        case TaskCreateFailureKind::kInternalTcbExhausted:
+            return "internal_tcb_exhausted";
+        case TaskCreateFailureKind::kUnknownOrFragmentation:
+            return "unknown_or_fragmentation";
+    }
+    return "unknown_or_fragmentation";
+}
+
+bool WaitAndReapSuspendedCapsTask(const std::function<bool()>& is_suspended_fn,
+                                  const std::function<void()>& delete_with_caps_fn,
+                                  const std::function<void(std::uint32_t)>& sleep_ms_fn,
+                                  std::uint32_t max_wait_ms,
+                                  std::uint32_t poll_ms) {
+    if (!is_suspended_fn || !delete_with_caps_fn) {
+        return false;
+    }
+    const std::uint32_t step = std::max<std::uint32_t>(1, poll_ms);
+    std::uint32_t waited_ms = 0;
+    while (!is_suspended_fn()) {
+        if (waited_ms >= max_wait_ms) {
+            return false;
+        }
+        const std::uint32_t slice = std::min<std::uint32_t>(step, max_wait_ms - waited_ms);
+        if (sleep_ms_fn) {
+            sleep_ms_fn(slice);
+        }
+        waited_ms += slice;
+    }
+    delete_with_caps_fn();
+    return true;
 }
 
 // ============================================================================

@@ -929,6 +929,327 @@ int main() {
         idle_gate.PublishAndMarkSessionExited();
     }
 
+    // 17. PR #6: PSRAM task-stack diagnostics, allocation failure, WithCaps/DeleteWithCaps
+    //     pairing, peer reaping, and 40x repeated start/stop/cancel cleanup stress test.
+    {
+        auto now_ms = []() -> std::uint64_t {
+            return static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+        };
+        auto sleep_ms = [](std::uint32_t ms) {
+            if (ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            }
+        };
+
+        // 17a. ClassifyTaskCreateFailure against real CoreS3 run9.log numbers & edge cases.
+        {
+            MemoryDiagnostics run9_mem;
+            run9_mem.free_internal = 10843;
+            run9_mem.min_free_internal = 4748;
+            run9_mem.largest_internal = 7680;
+            run9_mem.free_psram = 7965236;
+            run9_mem.largest_psram = 7900000;
+            check(ClassifyTaskCreateFailure(8192, 512, false, run9_mem) ==
+                      TaskCreateFailureKind::kInternalStackExhausted,
+                  "PR6-17a: run9.log internal largest=7680 < 8192 classified as internal_stack_exhausted");
+            check(std::string(TaskCreateFailureKindName(
+                      TaskCreateFailureKind::kInternalStackExhausted)) ==
+                      "internal_stack_exhausted",
+                  "PR6-17a: internal_stack_exhausted name matches");
+
+            MemoryDiagnostics low_psram = run9_mem;
+            low_psram.largest_psram = 4096;
+            check(ClassifyTaskCreateFailure(8192, 512, true, low_psram) ==
+                      TaskCreateFailureKind::kPsramStackExhausted,
+                  "PR6-17a: PSRAM largest=4096 < 8192 classified as psram_stack_exhausted");
+
+            MemoryDiagnostics low_tcb = run9_mem;
+            low_tcb.largest_internal = 128;
+            check(ClassifyTaskCreateFailure(8192, 512, true, low_tcb) ==
+                      TaskCreateFailureKind::kInternalTcbExhausted,
+                  "PR6-17a: internal largest=128 < TCB=512 classified as internal_tcb_exhausted");
+
+            check(ClassifyTaskCreateFailure(8192, 512, true, run9_mem) ==
+                      TaskCreateFailureKind::kUnknownOrFragmentation,
+                  "PR6-17a: sufficient PSRAM + TCB headroom classified as unknown_or_fragmentation");
+        }
+
+        // 17b. PSRAM allocation failure: headroom check, probe OOM, and mid-stream OOM.
+        {
+            std::atomic<std::size_t> live_bytes{0};
+            std::atomic<bool> fail_allocs{false};
+            std::size_t fake_free_psram = 1000 * 1024;  // Below 1,536 KiB threshold.
+
+            auto tracked_alloc = [&](std::size_t n) -> void* {
+                if (fail_allocs.load()) return nullptr;
+                void* p = std::malloc(n);
+                if (p) live_bytes.fetch_add(n);
+                return p;
+            };
+            auto tracked_free = [&](void* p) {
+                if (p) std::free(p);
+            };
+            auto free_psram_fn = [&]() { return fake_free_psram; };
+
+            // Headroom below 1,536 KiB rejects before allocating.
+            GeminiDownlinkPipeline low_headroom_pipe(PipelineConfig{}, now_ms, sleep_ms,
+                                                     tracked_alloc, tracked_free, free_psram_fn);
+            check(!low_headroom_pipe.InitializeSessionPool(),
+                  "PR6-17b: InitializeSessionPool fails cleanly below 1,536 KiB PSRAM headroom");
+            check(low_headroom_pipe.HasStreamFailure() && live_bytes.load() == 0,
+                  "PR6-17b: Headroom failure records stream error and allocates 0 bytes");
+
+            // Probe allocation fails even with reported headroom.
+            fake_free_psram = 7965236;
+            fail_allocs.store(true);
+            GeminiDownlinkPipeline probe_oom_pipe(PipelineConfig{}, now_ms, sleep_ms,
+                                                  tracked_alloc, tracked_free, free_psram_fn);
+            check(!probe_oom_pipe.InitializeSessionPool(),
+                  "PR6-17b: InitializeSessionPool fails cleanly when PSRAM probe returns nullptr");
+            check(probe_oom_pipe.Telemetry().alloc_failures == 1 && live_bytes.load() == 0,
+                  "PR6-17b: Probe OOM increments alloc_failures and leaks 0 bytes");
+
+            // Mid-stream PSRAM alloc failure during PushRawFrame.
+            fail_allocs.store(false);
+            GeminiDownlinkPipeline mid_oom_pipe(PipelineConfig{}, now_ms, sleep_ms,
+                                                tracked_alloc, tracked_free, free_psram_fn);
+            check(mid_oom_pipe.InitializeSessionPool(),
+                  "PR6-17b: InitializeSessionPool succeeds with ample PSRAM");
+            fail_allocs.store(true);
+            const char* sample = R"({"serverContent":{"turnComplete":true}})";
+            check(mid_oom_pipe.PushRawFrame(sample, std::strlen(sample)) ==
+                      InboxPushResult::kAllocFailed,
+                  "PR6-17b: PushRawFrame returns kAllocFailed on PSRAM OOM");
+            check(mid_oom_pipe.HasStreamFailure() &&
+                      mid_oom_pipe.Telemetry().alloc_failures >= 1,
+                  "PR6-17b: Mid-stream OOM latches stream failure and tracks alloc_failures");
+            mid_oom_pipe.ReleaseSessionPool();
+        }
+
+        // 17c. WaitAndReapSuspendedCapsTask: exact suspended-then-delete ordering & timeout fault.
+        {
+            int poll_count = 0;
+            bool deleted = false;
+            int delete_calls = 0;
+            bool suspended_when_deleted = false;
+            const bool reaped = WaitAndReapSuspendedCapsTask(
+                [&]() { return ++poll_count >= 3; },
+                [&]() {
+                    suspended_when_deleted = (poll_count >= 3);
+                    deleted = true;
+                    ++delete_calls;
+                },
+                [](std::uint32_t) {}, 50, 1);
+            check(reaped && deleted && delete_calls == 1 && suspended_when_deleted,
+                  "PR6-17c: Peer caps task reaped exactly once strictly after reaching suspended");
+
+            // Timeout: never reaches suspended -> MUST NOT call delete_with_caps, latch fault.
+            SessionLifecycleGate fault_gate;
+            check(fault_gate.TryBeginSession(), "PR6-17c: begin session for timeout test");
+            int stuck_delete_calls = 0;
+            const bool stuck_reaped = WaitAndReapSuspendedCapsTask(
+                []() { return false; }, [&]() { ++stuck_delete_calls; }, [](std::uint32_t) {},
+                5, 1);
+            check(!stuck_reaped && stuck_delete_calls == 0,
+                  "PR6-17c: Unsuspended peer task is NOT unsafely deleted on timeout");
+            fault_gate.LatchShutdownFault();
+            fault_gate.PublishAndMarkSessionExited();
+            check(fault_gate.IsShutdownFaulted() && !fault_gate.CanStartNewSession() &&
+                      !fault_gate.TryBeginSession(),
+                  "PR6-17c: LatchShutdownFault refuses future sessions fail-closed");
+        }
+
+        // 17d. 40x repeated session start/stop + task-create failures + cancellation + WithCaps cleanup.
+        {
+            constexpr std::size_t kLiveStackBytes = 12288;
+            constexpr std::size_t kDlStackBytes = 8192;
+            constexpr std::size_t kTcbBytes = 512;
+
+            SessionLifecycleGate gate;
+            std::atomic<int> with_caps_creates{0};
+            std::atomic<int> with_caps_deletes{0};
+            std::atomic<std::size_t> active_psram_stack_bytes{0};
+            std::atomic<std::size_t> active_tcb_bytes{0};
+            std::atomic<int> active_route_leases{0};
+            std::atomic<int> active_pipeline_allocs{0};
+
+            auto pipe_alloc = [&](std::size_t n) -> void* {
+                void* p = std::malloc(n);
+                if (p) active_pipeline_allocs.fetch_add(1);
+                return p;
+            };
+            auto pipe_free = [&](void* p) {
+                if (p) {
+                    active_pipeline_allocs.fetch_sub(1);
+                    std::free(p);
+                }
+            };
+            auto ample_psram = []() -> std::size_t { return 7965236; };
+
+            struct FakeCapsTask {
+                std::size_t stack_bytes = 0;
+                std::atomic<bool> suspended{false};
+                std::thread worker;
+            };
+
+            auto delete_with_caps = [&](FakeCapsTask* task) {
+                if (!task) return;
+                if (task->worker.joinable()) {
+                    task->worker.join();
+                }
+                active_psram_stack_bytes.fetch_sub(task->stack_bytes);
+                active_tcb_bytes.fetch_sub(kTcbBytes);
+                with_caps_deletes.fetch_add(1);
+                delete task;
+            };
+
+            std::atomic<int> session_create_failures{0};
+            std::atomic<int> downlink_create_failures{0};
+            std::atomic<int> cancelled_sessions{0};
+            std::atomic<int> normal_sessions{0};
+            std::atomic<bool> worker_ok{true};
+
+            for (int iter = 0; iter < 40; ++iter) {
+                const int mode = iter % 4;
+                if (!gate.CanStartNewSession() || !gate.TryBeginSession()) {
+                    worker_ok.store(false);
+                    break;
+                }
+
+                if (mode == 0) {
+                    // Simulate gemini_live WithCaps creation failure -> rollback gate without fault.
+                    session_create_failures.fetch_add(1);
+                    gate.PublishAndMarkSessionExited();
+                    if (gate.IsShutdownFaulted() || !gate.CanStartNewSession()) {
+                        worker_ok.store(false);
+                    }
+                    continue;
+                }
+
+                // Allocate PSRAM stack + internal TCB for gemini_live.
+                auto* live_task = new FakeCapsTask();
+                live_task->stack_bytes = kLiveStackBytes;
+                active_psram_stack_bytes.fetch_add(kLiveStackBytes);
+                active_tcb_bytes.fetch_add(kTcbBytes);
+                with_caps_creates.fetch_add(1);
+
+                live_task->worker = std::thread([&, mode]() {
+                    auto pipe = std::make_shared<GeminiDownlinkPipeline>(
+                        PipelineConfig{}, now_ms, sleep_ms, pipe_alloc, pipe_free, ample_psram);
+                    if (!pipe->InitializeSessionPool()) {
+                        worker_ok.store(false);
+                    }
+
+                    // Acquire simulated AudioService external route lease.
+                    active_route_leases.fetch_add(1);
+                    bool lease_held = true;
+                    FakeCapsTask* dl_task = nullptr;
+
+                    gate.MarkDownlinkStarted();
+                    if (mode == 1) {
+                        // Simulate gemini_downlink WithCaps creation failure.
+                        downlink_create_failures.fetch_add(1);
+                        gate.PublishAndMarkDownlinkExited();
+                    } else {
+                        dl_task = new FakeCapsTask();
+                        dl_task->stack_bytes = kDlStackBytes;
+                        active_psram_stack_bytes.fetch_add(kDlStackBytes);
+                        active_tcb_bytes.fetch_add(kTcbBytes);
+                        with_caps_creates.fetch_add(1);
+
+                        dl_task->worker = std::thread([&, pipe, dl_task]() {
+                            ManagedByteBuffer frame;
+                            while (pipe->PopRawFrame(frame, 10)) {
+                                // Drain a synthetic 60 ms PCM chunk under active generation.
+                                std::vector<std::int16_t> pcm(1440, 123);
+                                pipe->PushDecodedFramesWait(1, 24000, pcm);
+                                pipe->DrainDecodedToSink(
+                                    [](DecodedPcmFrame&) { return SinkWriteResult::kAccepted; },
+                                    false);
+                            }
+                            // Destroy locals before publishing exit and parking suspended.
+                            frame = ManagedByteBuffer{};
+                            gate.PublishAndMarkDownlinkExited();
+                            dl_task->suspended.store(true);
+                        });
+
+                        const char* dummy_ws = R"({"serverContent":{"modelTurn":{"parts":[]}}})";
+                        pipe->PushRawFrame(dummy_ws, std::strlen(dummy_ws));
+
+                        if (mode == 2) {
+                            // Mid-session cancellation + stop.
+                            cancelled_sessions.fetch_add(1);
+                            GeminiTurnCancellationTracker tracker;
+                            std::uint32_t gen_id = 0;
+                            tracker.OnServerModelTurn(100, gen_id);
+                            const auto abort_dec = tracker.OnLocalAbort(120);
+                            if (abort_dec.cancel_local_playback) {
+                                pipe->FlushGeneration(abort_dec.cancelled_generation_id);
+                            }
+                            pipe->RequestStop();
+                        } else {
+                            // Normal session completion + stop.
+                            normal_sessions.fetch_add(1);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                            pipe->RequestStop();
+                        }
+                    }
+
+                    // Teardown: join downlink, peer-reap WithCaps task, release route & PSRAM pool.
+                    const bool dl_exited = gate.WaitForDownlinkExit(1000);
+                    if (!dl_exited) {
+                        worker_ok.store(false);
+                    }
+                    if (dl_exited && dl_task != nullptr) {
+                        const bool reaped = WaitAndReapSuspendedCapsTask(
+                            [dl_task]() { return dl_task->suspended.load(); },
+                            [&]() {
+                                delete_with_caps(dl_task);
+                                dl_task = nullptr;
+                            },
+                            sleep_ms, 200, 1);
+                        if (!reaped || dl_task != nullptr) {
+                            worker_ok.store(false);
+                        }
+                    }
+
+                    if (lease_held) {
+                        active_route_leases.fetch_sub(1);
+                        lease_held = false;
+                    }
+                    pipe->ReleaseSessionPool();
+                    pipe.reset();
+                    gate.PublishAndMarkSessionExited();
+                });
+
+                if (!gate.WaitForIdle(2000)) {
+                    worker_ok.store(false);
+                }
+                // Model gemini_live's self vTaskDeleteWithCaps(nullptr) completion.
+                delete_with_caps(live_task);
+                live_task = nullptr;
+            }
+
+            check(worker_ok.load(),
+                  "PR6-17d: all 40 worker lifecycles, peer reaps, and idle waits succeeded");
+            check(session_create_failures.load() == 10 && downlink_create_failures.load() == 10 &&
+                      cancelled_sessions.load() == 10 && normal_sessions.load() == 10,
+                  "PR6-17d: executed all 40 mixed start/fail/cancel/normal cycles");
+            check(with_caps_creates.load() == with_caps_deletes.load() &&
+                      with_caps_creates.load() == 50,
+                  "PR6-17d: exact 1:1 WithCaps create/delete pairing (50/50)");
+            check(active_psram_stack_bytes.load() == 0 && active_tcb_bytes.load() == 0 &&
+                      active_route_leases.load() == 0 && active_pipeline_allocs.load() == 0,
+                  "PR6-17d: zero leaked PSRAM stacks, TCBs, audio routes, or pipeline allocations");
+            check(!gate.IsAnyTaskActive() && !gate.IsShutdownFaulted() &&
+                      gate.CanStartNewSession(),
+                  "PR6-17d: lifecycle gate clean and ready after 40x cycles");
+        }
+    }
+
     std::cout << (failures == 0 ? "All Gemini downlink pipeline tests passed.\n"
                                 : "Gemini downlink pipeline tests failed.\n");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

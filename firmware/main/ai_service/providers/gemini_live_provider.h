@@ -29,12 +29,15 @@ namespace qubito::ai {
 //   1. WebSocket::OnData (ssl_receive, 4 KB stack): copies raw frames into a bounded
 //      PSRAM inbox (512 KiB, 500 ms interruptible sliced wait -> stream-loss error on
 //      overflow). Zero JSON parsing, zero base64 decode, zero AudioService calls.
-//   2. gemini_downlink task (Core 0, 8 KiB provisional stack): parses JSON/base64,
-//      tracks generation-aware cancellation, splits PCM into 60 ms frames (<= 120 ms),
-//      buffers up to 12 s (576,000 B) in PSRAM waiting when full, and drains to
-//      AudioService with a 2 s stalled-speaker watchdog.
-//   3. gemini_live task (Core 0, 12 KiB stack): manages SNTP, ephemeral token minting,
-//      TLS/WSS connect, and 100% independent microphone AEC uplink.
+//   2. gemini_downlink task (Core 0, 8 KiB PSRAM stack via xTaskCreatePinnedToCoreWithCaps):
+//      parses JSON/base64, tracks generation-aware cancellation, splits PCM into 60 ms frames
+//      (<= 120 ms), buffers up to 12 s (576,000 B) in PSRAM waiting when full, and drains to
+//      AudioService with a 2 s stalled-speaker watchdog. Reaped synchronously by gemini_live
+//      via vTaskDeleteWithCaps(handle) after entering suspended state.
+//   3. gemini_live task (Core 0, 12 KiB PSRAM stack via xTaskCreatePinnedToCoreWithCaps):
+//      manages SNTP, ephemeral token minting, TLS/WSS connect, and 100% independent microphone
+//      AEC uplink. Self-deletes via vTaskDeleteWithCaps(nullptr) after all session resources
+//      and internal SRAM headroom are released.
 class GeminiLiveProvider final : public AIService {
 public:
     GeminiLiveProvider();
@@ -99,8 +102,6 @@ private:
 
     Application* app_ = nullptr;
     EventGroupHandle_t session_events_ = nullptr;
-    TaskHandle_t session_task_handle_ = nullptr;
-    TaskHandle_t downlink_task_handle_ = nullptr;
 
     mutable std::mutex mutex_;
     std::mutex ws_mutex_;
