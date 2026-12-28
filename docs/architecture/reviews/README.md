@@ -59,6 +59,9 @@ This directory contains the independent C1 reviews and the consolidated review d
 9. **ChatGPT PR #5 Review 1** — [`review_C1_PR5_ChatGPT_2026-12-28_Review-1.md`](review_C1_PR5_ChatGPT_2026-12-28_Review-1.md)  
    Read-only implementation review of PR #5 at `a016078c`. Records four high-priority issues (decoded PCM PSRAM allocation, cancellation/sink race, sink-error propagation, and shutdown timeout handling), two medium-priority items (native voice generation boundary and stale provenance), CI evidence, and the **REQUEST CHANGES / C1 WAIT** disposition.
 
+10. **Claude PR #5 Review 1** — [`review_C1_PR5_Claude_2026-12-28_Review-1.md`](review_C1_PR5_Claude_2026-12-28_Review-1.md)  
+   Read-only implementation review of PR #5 at `a016078c` with local host, token-issuer and sanitizer runs. Confirms spec conformance, requires the sink-error/downlink-exit fix before merge, recommends small fixes for the abort race, model-turn boundary and restart guard, and gives a position on each ChatGPT PR #5 finding. **REQUEST CHANGES / C1 WAIT**.
+
 ## Current overall disposition
 
 **C1: WAIT (PR #5 implementation review requests changes).** Do not flash Qubito until the identified PR #5 issues are resolved and reviewed, the exact resulting commit passes host tests and ESP-IDF CI, the Step 2 recovery package is archived and verified, and the exact single-slot flash procedure is explicitly approved.
