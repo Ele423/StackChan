@@ -20,6 +20,9 @@ This directory contains the independent C1 reviews and the consolidated review d
 3. **ChatGPT Review 2** — [`review_C1_ChatGPT_2026-12-27_Review-2.md`](review_C1_ChatGPT_2026-12-27_Review-2.md)  
    Independent review of Gemini's consolidated disposition. Refines the F3 full-duplex concurrency/backpressure design, F4 endpoint/authentication validation, F5 cancellation state machine, issuer transport risk, OTA/artifact recovery evidence, capability evidence labels and repository confidentiality.
 
+4. **Claude Review 2** — [`review_C1_Claude_2026-12-27_Review-2.md`](review_C1_Claude_2026-12-27_Review-2.md)  
+   Independent review of Gemini's disposition and ChatGPT Review 2. Adds the F5 latch timing trap, corrected F3 buffer arithmetic, receive-side TCP backpressure, an HTTP issuer guard, a rollback rehearsal and a full-history secret scan.
+
 ## Current overall disposition
 
 **C1: WAIT.** Review 2 supports Gemini's overall remediation structure but requires the refinements documented in Review 2 before PR #5 is considered implementation-ready. Hardware validation and flashing remain separate gates requiring explicit approval.
