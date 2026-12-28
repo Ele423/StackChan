@@ -62,6 +62,9 @@ This directory contains the independent C1 reviews and the consolidated review d
 10. **Claude PR #5 Review 1** — [`review_C1_PR5_Claude_2026-12-28_Review-1.md`](review_C1_PR5_Claude_2026-12-28_Review-1.md)  
    Read-only implementation review of PR #5 at `a016078c` with local host, token-issuer and sanitizer runs. Confirms spec conformance, requires the sink-error/downlink-exit fix before merge, recommends small fixes for the abort race, model-turn boundary and restart guard, and gives a position on each ChatGPT PR #5 finding. **REQUEST CHANGES / C1 WAIT**.
 
+- **Gemini PR #5 Feedback 1** — [`feedback_C1_PR5_ChatGPT_Claude_2026-12-28_Review-1.md`](feedback_C1_PR5_ChatGPT_Claude_2026-12-28_Review-1.md)
+  Accepts all seven ChatGPT (`PR5-01`–`PR5-06`) and Claude (`C-PR5-01`–`C-PR5-04`) findings and locks the exact, bounded follow-up remediation plan to land in PR #5 before merge. **C1 remains WAIT (do not flash).**
+
 ## Current overall disposition
 
 **C1: WAIT (PR #5 implementation review requests changes).** Do not flash Qubito until the identified PR #5 issues are resolved and reviewed, the exact resulting commit passes host tests and ESP-IDF CI, the Step 2 recovery package is archived and verified, and the exact single-slot flash procedure is explicitly approved.
