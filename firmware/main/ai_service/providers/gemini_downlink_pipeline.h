@@ -141,6 +141,9 @@ public:
     // Fail-closed destructor wait: blocks until both tasks have definitively exited.
     void WaitUntilAllExited(std::uint32_t poll_slice_ms = 50);
 
+    // Explicitly latches shutdown_faulted_ fail-closed when a task cannot be safely reaped.
+    void LatchShutdownFault();
+
     bool IsShutdownFaulted() const;
     bool IsAnyTaskActive() const;
     bool CanStartNewSession() const;
@@ -152,6 +155,45 @@ private:
     bool downlink_active_ = false;
     bool shutdown_faulted_ = false;
 };
+
+// Point-in-time internal SRAM and external PSRAM heap metrics captured at
+// initialization, task-creation, TLS, and session telemetry checkpoints (PR #6).
+struct MemoryDiagnostics {
+    std::size_t free_internal = 0;
+    std::size_t min_free_internal = 0;
+    std::size_t largest_internal = 0;
+    std::size_t free_psram = 0;
+    std::size_t largest_psram = 0;
+};
+
+enum class TaskCreateFailureKind : std::uint8_t {
+    kPsramStackExhausted = 0,
+    kInternalStackExhausted = 1,
+    kInternalTcbExhausted = 2,
+    kUnknownOrFragmentation = 3,
+};
+
+// Classifies a failed FreeRTOS task creation against observed heap headroom so
+// hardware logs confirm stack vs TCB allocation failures rather than assuming from free totals.
+TaskCreateFailureKind ClassifyTaskCreateFailure(std::size_t requested_stack_bytes,
+                                                std::size_t tcb_internal_bytes,
+                                                bool stack_in_psram,
+                                                const MemoryDiagnostics& mem);
+
+const char* TaskCreateFailureKindName(TaskCreateFailureKind kind);
+
+// Waits until a peer xTaskCreatePinnedToCoreWithCaps() task enters suspended state
+// (after its exit publication completes) before invoking delete_with_caps_fn().
+// Uses whole-tick polling (default 10 ms so pdMS_TO_TICKS(10) >= 1 at 100 Hz) and optional
+// wall-clock deadline tracking (Claude §3.1) so brief yields never prematurely exhaust max_wait_ms.
+// Returns true if cleanly reaped; false on timeout (caller must latch shutdown_faulted_
+// fail-closed and MUST NOT delete a task that has not reached suspended state).
+bool WaitAndReapSuspendedCapsTask(const std::function<bool()>& is_suspended_fn,
+                                  const std::function<void()>& delete_with_caps_fn,
+                                  const std::function<void(std::uint32_t)>& sleep_ms_fn,
+                                  std::uint32_t max_wait_ms = 200,
+                                  std::uint32_t poll_ms = 10,
+                                  const std::function<std::uint64_t()>& clock_ms_fn = nullptr);
 
 // Splits a PCM16 mono chunk into sub-frames of at most max_chunk_ms (default 60 ms,
 // always <= AudioService's 120 ms hard cap). Helper retained for unit testing;

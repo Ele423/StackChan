@@ -7,13 +7,23 @@
 #include <display.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_memory_utils.h>
 #include <esp_timer.h>
+#include <freertos/idf_additions.h>
 #include <http.h>
 #include <network_interface.h>
 #include <wifi_manager.h>
 
 #include <ctime>
+#include <new>
 #include <utility>
+
+#if !defined(CONFIG_SPIRAM) || !CONFIG_SPIRAM
+#error "GeminiLiveProvider PSRAM task stacks require CONFIG_SPIRAM=y"
+#endif
+#if !defined(CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM) || !CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+#error "GeminiLiveProvider PSRAM task stacks require CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y"
+#endif
 
 namespace qubito::ai {
 namespace {
@@ -28,13 +38,15 @@ constexpr EventBits_t kEventTaskExited = (1 << 4);
 constexpr EventBits_t kEventDownlinkExited = (1 << 5);
 constexpr EventBits_t kEventStreamFailure = (1 << 6);
 
-// C3-03 / R4-04: Keep gemini_live at 12 KiB until E4 HWM measurements justify changes.
-// gemini_downlink is sized at 8 KiB provisionally and logs its HWM on CoreS3.
+// PR #6: Move ONLY gemini_live (12 KiB) and gemini_downlink (8 KiB) stacks to PSRAM via
+// xTaskCreatePinnedToCoreWithCaps(..., kPsramTaskStackCaps), paired strictly with
+// vTaskDeleteWithCaps(). Neither task performs flash/NVS writes or cache-disabled code.
 constexpr std::uint32_t kSessionTaskStackBytes = 12288;
 constexpr std::uint32_t kDownlinkTaskStackBytes = 8192;
 constexpr UBaseType_t kSessionTaskPriority = 4;
 constexpr UBaseType_t kDownlinkTaskPriority = 4;
 constexpr BaseType_t kNetworkTaskCore = 0;  // Keep network/JSON off Core 1 (AFE/Opus audio).
+constexpr UBaseType_t kPsramTaskStackCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 
 constexpr std::uint32_t kHttpTimeoutMs = 10000;
 constexpr std::uint32_t kSetupWaitTimeoutMs = 10000;
@@ -65,6 +77,28 @@ void PsramFree(void* ptr) {
 
 std::size_t PsramFreeBytes() {
     return heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
+MemoryDiagnostics CaptureMemoryDiagnostics() {
+    MemoryDiagnostics mem;
+    mem.free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    mem.min_free_internal = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    mem.largest_internal = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    mem.free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    mem.largest_psram = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return mem;
+}
+
+void LogMemoryCheckpoint(const char* checkpoint, std::uint32_t session_id,
+                         const MemoryDiagnostics& mem) {
+    ESP_LOGI(TAG,
+             "[mem:%s] sid=%lu heap_int=%u(min=%u,largest=%u) psram=%u(largest=%u)",
+             checkpoint, static_cast<unsigned long>(session_id),
+             static_cast<unsigned>(mem.free_internal),
+             static_cast<unsigned>(mem.min_free_internal),
+             static_cast<unsigned>(mem.largest_internal),
+             static_cast<unsigned>(mem.free_psram),
+             static_cast<unsigned>(mem.largest_psram));
 }
 
 }  // namespace
@@ -182,6 +216,7 @@ AIServiceResult GeminiLiveProvider::initialize(const AIServiceConfig& config,
     setState(AIServiceState::Disconnected);
     ESP_LOGI(TAG, "Initialized Gemini Live provider (issuer=%s, model=%s)",
              RedactUrlForLog(credentials_.issuer_url).c_str(), config_.model.c_str());
+    LogMemoryCheckpoint("init", 0, CaptureMemoryDiagnostics());
     return AIServiceResult::Ok;
 }
 
@@ -271,26 +306,56 @@ AIServiceResult GeminiLiveProvider::startListening() {
                                               kEventGoAway | kEventStopRequested |
                                               kEventTaskExited | kEventStreamFailure);
 
+    const MemoryDiagnostics pre_mem = CaptureMemoryDiagnostics();
+    LogMemoryCheckpoint("pre_session_task", session_id, pre_mem);
+
     struct TaskArgs {
         GeminiLiveProvider* self;
         std::uint32_t session_id;
     };
-    auto* args = new TaskArgs{this, session_id};
-    BaseType_t created = xTaskCreatePinnedToCore(
-        [](void* raw) {
-            auto* task_args = static_cast<TaskArgs*>(raw);
-            GeminiLiveProvider* self = task_args->self;
-            const std::uint32_t sid = task_args->session_id;
-            delete task_args;
-            self->runSessionTask(sid);
-            vTaskDelete(nullptr);
-        },
-        "gemini_live", kSessionTaskStackBytes, args, kSessionTaskPriority, &session_task_handle_,
-        kNetworkTaskCore);
-    if (created != pdPASS) {
+    auto* args = new (std::nothrow) TaskArgs{this, session_id};
+    TaskHandle_t created_handle = nullptr;
+    BaseType_t created = errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY;
+    if (args != nullptr) {
+        created = xTaskCreatePinnedToCoreWithCaps(
+            [](void* raw) {
+                auto* task_args = static_cast<TaskArgs*>(raw);
+                GeminiLiveProvider* self = task_args->self;
+                const std::uint32_t sid = task_args->session_id;
+                delete task_args;
+                self->runSessionTask(sid);
+                // All runSessionTask locals are now destroyed.
+                // Publish exit event + mark gate exited as the final access to `self`.
+                self->publishSessionExit();
+                // Strictly paired with xTaskCreatePinnedToCoreWithCaps(). At this point
+                // downlink, WebSocket/TLS, audio route, and PSRAM pool are already freed,
+                // leaving full internal SRAM headroom for FreeRTOS WithCaps cleanup.
+                vTaskDeleteWithCaps(nullptr);
+            },
+            "gemini_live", kSessionTaskStackBytes, args, kSessionTaskPriority, &created_handle,
+            kNetworkTaskCore, kPsramTaskStackCaps);
+    }
+    if (args == nullptr || created != pdPASS) {
+        const bool args_allocated = (args != nullptr);
+        const MemoryDiagnostics fail_mem = CaptureMemoryDiagnostics();
+        const TaskCreateFailureKind cause = ClassifyTaskCreateFailure(
+            kSessionTaskStackBytes, sizeof(StaticTask_t), true, fail_mem);
         delete args;
         session_running_.store(false);
-        ESP_LOGE(TAG, "Failed to create gemini_live session task");
+        ESP_LOGE(TAG,
+                 "Failed to create gemini_live task (sid=%lu, ret=%d, args_ok=%d, "
+                 "req_stack=%uB, caps=0x%x, tcb_need=%uB, cause=%s, "
+                 "heap_int=%u, min_int=%u, largest_int=%u, psram=%u, largest_psram=%u)",
+                 static_cast<unsigned long>(session_id), static_cast<int>(created),
+                 args_allocated ? 1 : 0, static_cast<unsigned>(kSessionTaskStackBytes),
+                 static_cast<unsigned>(kPsramTaskStackCaps),
+                 static_cast<unsigned>(sizeof(StaticTask_t)),
+                 TaskCreateFailureKindName(cause),
+                 static_cast<unsigned>(fail_mem.free_internal),
+                 static_cast<unsigned>(fail_mem.min_free_internal),
+                 static_cast<unsigned>(fail_mem.largest_internal),
+                 static_cast<unsigned>(fail_mem.free_psram),
+                 static_cast<unsigned>(fail_mem.largest_psram));
         scheduleAlert("Gemini Live", "Low memory starting session", "warning");
         publishSessionExit();
         return AIServiceResult::InvalidState;
@@ -816,6 +881,19 @@ void GeminiLiveProvider::processRawServerFrame(
 }
 
 void GeminiLiveProvider::runDownlinkTask(std::uint32_t session_id) {
+    int stack_probe = 0;
+    const bool stack_in_psram = esp_ptr_external_ram(&stack_probe);
+    const MemoryDiagnostics entry_mem = CaptureMemoryDiagnostics();
+    ESP_LOGI(TAG,
+             "gemini_downlink started (sid=%lu, stack=%p, psram_stack=%d, req=%uB, "
+             "heap_int=%u, largest_int=%u, psram=%u, largest_psram=%u)",
+             static_cast<unsigned long>(session_id), static_cast<const void*>(&stack_probe),
+             stack_in_psram ? 1 : 0, static_cast<unsigned>(kDownlinkTaskStackBytes),
+             static_cast<unsigned>(entry_mem.free_internal),
+             static_cast<unsigned>(entry_mem.largest_internal),
+             static_cast<unsigned>(entry_mem.free_psram),
+             static_cast<unsigned>(entry_mem.largest_psram));
+
     auto& audio = app_->GetAudioService();
     auto pipe = activePipeline();
     ManagedByteBuffer raw_frame;
@@ -923,11 +1001,6 @@ void GeminiLiveProvider::runDownlinkTask(std::uint32_t session_id) {
         downlink_stack_hwm_bytes_.store(
             static_cast<std::uint32_t>(hwm_words * sizeof(StackType_t)));
     }
-
-    (void)session_id;
-    downlink_task_handle_ = nullptr;
-    // PR5-R3-01 / Claude §3.6: Publish event bit first, then mark gate exited as final access.
-    publishDownlinkExit();
 }
 
 void GeminiLiveProvider::publishDownlinkExit() {
@@ -953,11 +1026,7 @@ std::shared_ptr<GeminiDownlinkPipeline> GeminiLiveProvider::activePipeline() con
 
 void GeminiLiveProvider::logResourceTelemetry(const char* phase, std::uint32_t session_id,
                                               const SessionMetrics& m) {
-    const std::size_t free_internal =
-        heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    const std::size_t min_free_internal =
-        heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    const std::size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    const MemoryDiagnostics mem = CaptureMemoryDiagnostics();
     const UBaseType_t live_hwm_bytes =
         static_cast<UBaseType_t>(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t));
     const std::uint32_t dl_hwm_bytes = downlink_stack_hwm_bytes_.load();
@@ -967,14 +1036,19 @@ void GeminiLiveProvider::logResourceTelemetry(const char* phase, std::uint32_t s
     const PipelineTelemetry pt = pipe ? pipe->Telemetry() : PipelineTelemetry{};
 
     ESP_LOGI(TAG,
-             "[%s] sid=%lu heap_int=%u(min=%u) psram=%u stack_live=%uB stack_dl=%uB "
+             "[%s] sid=%lu heap_int=%u(min=%u,largest=%u) psram=%u(largest=%u) "
+             "stack_live=%uB stack_dl=%uB "
              "up=%lu(mute=%lu,fail=%lu) dn_rx=%lu(sub=%lu,sup=%lu,cnd=%lu,badfmt=%lu) "
              "inbox_pk=%uB(maxf=%uB,ovf=%lu,w=%lu/%lums,drop=%lu) "
              "dec_pk=%uB(retry=%lu,stall=%lu,loss=%lu,sinkf=%lu) "
              "cap_drop=%lu turns=%lu barge=%lu",
              phase, static_cast<unsigned long>(session_id),
-             static_cast<unsigned>(free_internal), static_cast<unsigned>(min_free_internal),
-             static_cast<unsigned>(free_psram), static_cast<unsigned>(live_hwm_bytes),
+             static_cast<unsigned>(mem.free_internal),
+             static_cast<unsigned>(mem.min_free_internal),
+             static_cast<unsigned>(mem.largest_internal),
+             static_cast<unsigned>(mem.free_psram),
+             static_cast<unsigned>(mem.largest_psram),
+             static_cast<unsigned>(live_hwm_bytes),
              static_cast<unsigned>(dl_hwm_bytes),
              static_cast<unsigned long>(m.uplink_frames_sent),
              static_cast<unsigned long>(m.uplink_frames_muted_half_duplex),
@@ -1001,7 +1075,21 @@ void GeminiLiveProvider::logResourceTelemetry(const char* phase, std::uint32_t s
 }
 
 void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
+    int stack_probe = 0;
+    const bool stack_in_psram = esp_ptr_external_ram(&stack_probe);
+    const MemoryDiagnostics entry_mem = CaptureMemoryDiagnostics();
+    ESP_LOGI(TAG,
+             "gemini_live started (sid=%lu, stack=%p, psram_stack=%d, req=%uB, "
+             "heap_int=%u, largest_int=%u, psram=%u, largest_psram=%u)",
+             static_cast<unsigned long>(session_id), static_cast<const void*>(&stack_probe),
+             stack_in_psram ? 1 : 0, static_cast<unsigned>(kSessionTaskStackBytes),
+             static_cast<unsigned>(entry_mem.free_internal),
+             static_cast<unsigned>(entry_mem.largest_internal),
+             static_cast<unsigned>(entry_mem.free_psram),
+             static_cast<unsigned>(entry_mem.largest_psram));
+
     std::uint32_t lease_id = 0;
+    TaskHandle_t downlink_handle = nullptr;
     EphemeralTokenGrant grant;
     auto& board = Board::GetInstance();
     auto& audio = app_->GetAudioService();
@@ -1050,10 +1138,28 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
             ws_to_close.reset();
         }
 
-        // 4. PR5-04 / R2-03 / Claude §2.3: Join gemini_downlink BEFORE releasing AudioService
-        //    route or pipeline. If join times out, latch shutdown_faulted_ fail-closed, hold
-        //    route/pipeline intact, refuse future sessions, and alert the user to restart.
-        const bool downlink_exited = lifecycle_gate_.WaitForDownlinkExit(3000);
+        // 4. PR5-04 / R2-03 / Claude §2.3 / PR #6: Join gemini_downlink and synchronously reap
+        //    its WithCaps task via peer vTaskDeleteWithCaps(downlink_handle) BEFORE releasing
+        //    AudioService route or pipeline. If join or suspend wait times out, latch
+        //    shutdown_faulted_ fail-closed, hold route/pipeline intact, refuse future sessions,
+        //    and alert the user to restart.
+        bool downlink_exited = lifecycle_gate_.WaitForDownlinkExit(3000);
+        if (downlink_exited && downlink_handle != nullptr) {
+            const bool reaped = WaitAndReapSuspendedCapsTask(
+                [downlink_handle]() { return eTaskGetState(downlink_handle) == eSuspended; },
+                [&downlink_handle]() {
+                    vTaskDeleteWithCaps(downlink_handle);
+                    downlink_handle = nullptr;
+                },
+                EspSleepMs, 200, 10, EspNowMs);
+            if (!reaped) {
+                ESP_LOGE(TAG,
+                         "gemini_downlink did not enter eSuspended within 200 ms; "
+                         "latching fail-closed fault without unsafe deletion");
+                lifecycle_gate_.LatchShutdownFault();
+                downlink_exited = false;
+            }
+        }
         grant.WipeSecrets();
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 
@@ -1065,16 +1171,13 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
 
         if (!downlink_exited) {
             ESP_LOGE(TAG,
-                     "gemini_downlink failed to exit within 3000 ms; latching fail-closed fault "
+                     "gemini_downlink failed to exit/reap cleanly; latching fail-closed fault "
                      "(holding audio route and pipeline until restart)");
             emitError("Audio stuck — please restart Qubito");
             scheduleAlert("Gemini Live", "Audio stuck — please restart Qubito", "warning");
             logResourceTelemetry("session_end_timeout", session_id, final_metrics);
             setState(AIServiceState::Error);
             session_running_.store(false);
-            session_task_handle_ = nullptr;
-            // PR5-R3-01 / Claude §3.6: Publish event bit first, then mark gate exited as final access.
-            publishSessionExit();
             return;
         }
 
@@ -1104,9 +1207,6 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
         setState(WifiManager::GetInstance().IsConnected() ? AIServiceState::Connected
                                                           : AIServiceState::Disconnected);
         session_running_.store(false);
-        session_task_handle_ = nullptr;
-        // PR5-R3-01 / Claude §3.6: Publish event bit first, then mark gate exited as final access.
-        publishSessionExit();
     };
 
     setState(AIServiceState::Connecting);
@@ -1136,11 +1236,17 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
     auto new_pipe = std::make_shared<GeminiDownlinkPipeline>(
         PipelineConfig{}, EspNowMs, EspSleepMs, PsramAlloc, PsramFree, PsramFreeBytes);
     if (!new_pipe->InitializeSessionPool()) {
+        const MemoryDiagnostics oom_mem = CaptureMemoryDiagnostics();
         const std::string oom_reason = new_pipe->HasStreamFailure()
                                            ? new_pipe->StreamFailureReason()
                                            : "Low PSRAM for audio buffers";
-        ESP_LOGE(TAG, "PSRAM admission check failed: %s (free_psram=%u)", oom_reason.c_str(),
-                 static_cast<unsigned>(PsramFreeBytes()));
+        ESP_LOGE(TAG,
+                 "PSRAM admission check failed: %s (heap_int=%u, largest_int=%u, "
+                 "psram=%u, largest_psram=%u)",
+                 oom_reason.c_str(), static_cast<unsigned>(oom_mem.free_internal),
+                 static_cast<unsigned>(oom_mem.largest_internal),
+                 static_cast<unsigned>(oom_mem.free_psram),
+                 static_cast<unsigned>(oom_mem.largest_psram));
         emitError(oom_reason);
         scheduleAlert("Gemini Live", "Low PSRAM for audio", "warning");
         cleanup();
@@ -1188,29 +1294,62 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
              static_cast<unsigned long>(fmt.native_playback_sample_rate_hz),
              half_duplex_mic_mute_.load() ? 1 : 0);
 
-    // 5. Start dedicated gemini_downlink consumer task (Core 0, 8 KiB provisional stack).
+    // 5. Start dedicated gemini_downlink consumer task (Core 0, 8 KiB PSRAM stack).
+    const MemoryDiagnostics pre_dl_mem = CaptureMemoryDiagnostics();
+    LogMemoryCheckpoint("pre_downlink_task", session_id, pre_dl_mem);
+
     xEventGroupClearBits(session_events_, kEventDownlinkExited);
     lifecycle_gate_.MarkDownlinkStarted();
     struct DownlinkArgs {
         GeminiLiveProvider* self;
         std::uint32_t session_id;
     };
-    auto* dl_args = new DownlinkArgs{this, session_id};
-    BaseType_t dl_created = xTaskCreatePinnedToCore(
-        [](void* raw) {
-            auto* a = static_cast<DownlinkArgs*>(raw);
-            GeminiLiveProvider* self = a->self;
-            const std::uint32_t sid = a->session_id;
-            delete a;
-            self->runDownlinkTask(sid);
-            vTaskDelete(nullptr);
-        },
-        "gemini_downlink", kDownlinkTaskStackBytes, dl_args, kDownlinkTaskPriority,
-        &downlink_task_handle_, kNetworkTaskCore);
-    if (dl_created != pdPASS) {
+    auto* dl_args = new (std::nothrow) DownlinkArgs{this, session_id};
+    downlink_handle = nullptr;
+    BaseType_t dl_created = errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY;
+    if (dl_args != nullptr) {
+        dl_created = xTaskCreatePinnedToCoreWithCaps(
+            [](void* raw) {
+                auto* a = static_cast<DownlinkArgs*>(raw);
+                GeminiLiveProvider* self = a->self;
+                const std::uint32_t sid = a->session_id;
+                delete a;
+                self->runDownlinkTask(sid);
+                // All runDownlinkTask locals are now destroyed.
+                // Publish exit event + mark gate exited as the final access to `self`.
+                self->publishDownlinkExit();
+                // Park suspended so gemini_live reaps this task synchronously via
+                // peer vTaskDeleteWithCaps(downlink_handle) without spawning a
+                // self-delete cleanup task under low internal SRAM (ESP-IDF #19559).
+                for (;;) {
+                    vTaskSuspend(nullptr);
+                }
+            },
+            "gemini_downlink", kDownlinkTaskStackBytes, dl_args, kDownlinkTaskPriority,
+            &downlink_handle, kNetworkTaskCore, kPsramTaskStackCaps);
+    }
+    if (dl_args == nullptr || dl_created != pdPASS) {
+        const bool dl_args_allocated = (dl_args != nullptr);
+        const MemoryDiagnostics fail_mem = CaptureMemoryDiagnostics();
+        const TaskCreateFailureKind cause = ClassifyTaskCreateFailure(
+            kDownlinkTaskStackBytes, sizeof(StaticTask_t), true, fail_mem);
+        downlink_handle = nullptr;
         delete dl_args;
         publishDownlinkExit();
-        ESP_LOGE(TAG, "Failed to create gemini_downlink task");
+        ESP_LOGE(TAG,
+                 "Failed to create gemini_downlink task (sid=%lu, ret=%d, args_ok=%d, "
+                 "req_stack=%uB, caps=0x%x, tcb_need=%uB, cause=%s, "
+                 "heap_int=%u, min_int=%u, largest_int=%u, psram=%u, largest_psram=%u)",
+                 static_cast<unsigned long>(session_id), static_cast<int>(dl_created),
+                 dl_args_allocated ? 1 : 0, static_cast<unsigned>(kDownlinkTaskStackBytes),
+                 static_cast<unsigned>(kPsramTaskStackCaps),
+                 static_cast<unsigned>(sizeof(StaticTask_t)),
+                 TaskCreateFailureKindName(cause),
+                 static_cast<unsigned>(fail_mem.free_internal),
+                 static_cast<unsigned>(fail_mem.min_free_internal),
+                 static_cast<unsigned>(fail_mem.largest_internal),
+                 static_cast<unsigned>(fail_mem.free_psram),
+                 static_cast<unsigned>(fail_mem.largest_psram));
         emitError("Low memory starting downlink");
         scheduleAlert("Gemini Live", "Low memory starting audio", "warning");
         cleanup();
