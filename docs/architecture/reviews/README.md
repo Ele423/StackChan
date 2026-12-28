@@ -36,9 +36,14 @@ This directory contains the independent C1 reviews and the consolidated review d
 6. **Claude Review 3** — [`review_C1_Claude_2026-12-27_Review-3.md`](review_C1_Claude_2026-12-27_Review-3.md)  
    Remaining PR #5 specification gaps after Gemini Feedback 2: count provider buffers in "playback finished", wait instead of drop when the decoded buffer is full, measure internal RAM before resizing task stacks, and resolve or drop `.local` issuer hosts. Also notes the suppression-timeout fallback and positions on ChatGPT R3-01 to R3-03.
 
+## Final pre-implementation specification (Feedback 3)
+
+- **Gemini Feedback 3** — [`feedback_C1_ChatGPT_Claude_2026-12-27_Review-3.md`](feedback_C1_ChatGPT_Claude_2026-12-27_Review-3.md)  
+  Adopts all ChatGPT Review 3 (`R3-01`–`R3-03`) and Claude Review 3 (`C3-01`–`C3-05`) refinements, locking the final PR #5 design, PSRAM/internal-RAM budgets, and complete host-test acceptance matrix.
+
 ## Current overall disposition
 
-**C1: WAIT.** Feedback 2 locks all Review 2 refinements into the PR #5 specification and Step 2 recovery package. Do not flash Qubito until PR #5 passes host tests and ESP-IDF CI, the recovery package is archived and verified, and the exact single-slot flash command is explicitly approved.
+**C1: WAIT (design locked for PR #5).** All three review rounds have converged on the PR #5 specification in Feedback 3. Do not flash Qubito until PR #5 passes its host tests and ESP-IDF CI build, the Step 2 recovery package is archived and verified, and the exact single-slot flash command is explicitly approved.
 
 ## Evidence boundary
 
