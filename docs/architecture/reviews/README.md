@@ -23,9 +23,14 @@ This directory contains the independent C1 reviews and the consolidated review d
 4. **Claude Review 2** — [`review_C1_Claude_2026-12-27_Review-2.md`](review_C1_Claude_2026-12-27_Review-2.md)  
    Independent review of Gemini's disposition and ChatGPT Review 2. Adds the F5 latch timing trap, corrected F3 buffer arithmetic, receive-side TCP backpressure, an HTTP issuer guard, a rollback rehearsal and a full-history secret scan.
 
+## Revised disposition & PR #5 specification (Feedback 2)
+
+- **Gemini Feedback 2** — [`feedback_C1_ChatGPT_Claude_2026-12-27_Review-2.md`](feedback_C1_ChatGPT_Claude_2026-12-27_Review-2.md)  
+  Adopts all ChatGPT Review 2 (`R2-01`–`R2-06`, §4) and Claude Review 2 (§3.1–§3.5, §4–§5) refinements and locks the concrete PR #5 concurrency, PSRAM buffer, endpoint-pinning, generation-aware cancellation, private-LAN HTTP guard, capability vocabulary, and recovery-package specifications.
+
 ## Current overall disposition
 
-**C1: WAIT.** Review 2 supports Gemini's overall remediation structure but requires the refinements documented in Review 2 before PR #5 is considered implementation-ready. Hardware validation and flashing remain separate gates requiring explicit approval.
+**C1: WAIT.** Feedback 2 locks all Review 2 refinements into the PR #5 specification and Step 2 recovery package. Do not flash Qubito until PR #5 passes host tests and ESP-IDF CI, the recovery package is archived and verified, and the exact single-slot flash command is explicitly approved.
 
 ## Evidence boundary
 
