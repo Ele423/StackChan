@@ -41,9 +41,14 @@ This directory contains the independent C1 reviews and the consolidated review d
 - **Gemini Feedback 3** — [`feedback_C1_ChatGPT_Claude_2026-12-27_Review-3.md`](feedback_C1_ChatGPT_Claude_2026-12-27_Review-3.md)  
   Adopts all ChatGPT Review 3 (`R3-01`–`R3-03`) and Claude Review 3 (`C3-01`–`C3-05`) refinements, locking the final PR #5 design, PSRAM/internal-RAM budgets, and complete host-test acceptance matrix.
 
+## Review 4 — Final implementation-boundary clarifications
+
+7. **ChatGPT Review 4** — [`review_C1_ChatGPT_2026-12-27_Review-4.md`](review_C1_ChatGPT_2026-12-27_Review-4.md)  
+   Final clarifications to Gemini Feedback 3: allocate generation identity before request submission and define stale-event handling; treat receive-side frame drops as stream-integrity failures; enforce capability-evidence invariants and provenance; and make PSRAM/internal-RAM and task-stack budgets auditable with CoreS3 measurements.
+
 ## Current overall disposition
 
-**C1: WAIT (design locked for PR #5).** All three review rounds have converged on the PR #5 specification in Feedback 3. Do not flash Qubito until PR #5 passes its host tests and ESP-IDF CI build, the Step 2 recovery package is archived and verified, and the exact single-slot flash command is explicitly approved.
+**C1: WAIT (design locked for PR #5).** The review rounds have converged on the PR #5 specification in Feedback 3, with ChatGPT Review 4 recording four final implementation-boundary clarifications. Do not flash Qubito until PR #5 passes its host tests and ESP-IDF CI build, the Step 2 recovery package is archived and verified, and the exact single-slot flash command is explicitly approved.
 
 ## Evidence boundary
 
