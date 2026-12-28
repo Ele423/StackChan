@@ -83,6 +83,9 @@ This directory contains the independent C1 reviews and the consolidated review d
 15. **ChatGPT PR #5 Review 4** — [`review_C1_PR5_ChatGPT_2026-12-28_Review-4.md`](review_C1_PR5_ChatGPT_2026-12-28_Review-4.md)  
    Final implementation review of head `c607637a` against Gemini's final PR #5 revision. Confirms the task-exit publication/lifetime race is fixed and tested, accepts the explicitly narrowed internal-heap OOM boundary, and verifies matching green host/ESP-IDF CI plus updated artifact provenance. **APPROVE PR #5 FOR MERGE; overall C1 remains WAIT pending E4 device validation and separate recovery/flash gates.**
 
+16. **Claude PR #5 Review 4** — [`review_C1_PR5_Claude_2026-12-28_Review-4.md`](review_C1_PR5_Claude_2026-12-28_Review-4.md)  
+   Final check of the second PR #5 revision (head `c607637a`, CI run `#52363467557`). Confirms CI matches the exact head, that the task-exit race fix, notify-under-lock, non-latching restart wait, tests, OOM wording and provenance are all closed, and independently reproduces the sanitizer runs. Agrees with ChatGPT Review 4 and clarifies that E4 follows the first flash. Notes the binary SHA-256 it could not verify and the build-expiry and flash-command cautions. **APPROVE PR #5 FOR MERGE; flashing remains WAIT on the Step 2 recovery package.**
+
 ## Current overall disposition
 
 **PR #5: approved by this technical review for merge as a source change. C1 device readiness: WAIT. Do not flash Qubito.** E4 CoreS3 validation, the Step 2 recovery checkpoint, read-only `otadata` inspection, and explicit owner approval of the exact single-slot flash/rollback procedure remain separate gates.
