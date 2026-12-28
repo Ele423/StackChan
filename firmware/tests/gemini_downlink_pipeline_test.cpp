@@ -1060,6 +1060,33 @@ int main() {
             check(fault_gate.IsShutdownFaulted() && !fault_gate.CanStartNewSession() &&
                       !fault_gate.TryBeginSession(),
                   "PR6-17c: LatchShutdownFault refuses future sessions fail-closed");
+
+            // Claude §3.1: Wall-clock deadline resists short/zero-tick yields and uses poll_ms=10.
+            std::uint64_t fake_clock_ms = 1000;
+            int yield_polls = 0;
+            bool wc_deleted = false;
+            std::uint32_t observed_slice = 0;
+            const bool wc_reaped = WaitAndReapSuspendedCapsTask(
+                [&]() { return ++yield_polls >= 25; },
+                [&]() { wc_deleted = true; },
+                [&](std::uint32_t slice_ms) {
+                    observed_slice = slice_ms;
+                    // Simulate sub-slice yield (1 ms wall elapsed per 10 ms requested slice).
+                    fake_clock_ms += 1;
+                },
+                200, 10, [&]() { return fake_clock_ms; });
+            check(wc_reaped && wc_deleted && yield_polls == 25 && observed_slice == 10,
+                  "PR6-17c: Wall-clock deadline survives >20 short yields under 200 ms with 10 ms slices");
+
+            // Wall-clock timeout fires once elapsed clock reaches 200 ms without unsafe delete.
+            fake_clock_ms = 5000;
+            int wc_timeout_deletes = 0;
+            const bool wc_timed_out = !WaitAndReapSuspendedCapsTask(
+                []() { return false; }, [&]() { ++wc_timeout_deletes; },
+                [&](std::uint32_t slice_ms) { fake_clock_ms += slice_ms; }, 200, 10,
+                [&]() { return fake_clock_ms; });
+            check(wc_timed_out && wc_timeout_deletes == 0 && fake_clock_ms == 5200,
+                  "PR6-17c: Wall-clock deadline expires accurately at 200 ms without deleting task");
         }
 
         // 17d. 40x repeated session start/stop + task-create failures + cancellation + WithCaps cleanup.

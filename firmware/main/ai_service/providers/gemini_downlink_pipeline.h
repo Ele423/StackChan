@@ -184,13 +184,16 @@ const char* TaskCreateFailureKindName(TaskCreateFailureKind kind);
 
 // Waits until a peer xTaskCreatePinnedToCoreWithCaps() task enters suspended state
 // (after its exit publication completes) before invoking delete_with_caps_fn().
+// Uses whole-tick polling (default 10 ms so pdMS_TO_TICKS(10) >= 1 at 100 Hz) and optional
+// wall-clock deadline tracking (Claude §3.1) so brief yields never prematurely exhaust max_wait_ms.
 // Returns true if cleanly reaped; false on timeout (caller must latch shutdown_faulted_
 // fail-closed and MUST NOT delete a task that has not reached suspended state).
 bool WaitAndReapSuspendedCapsTask(const std::function<bool()>& is_suspended_fn,
                                   const std::function<void()>& delete_with_caps_fn,
                                   const std::function<void(std::uint32_t)>& sleep_ms_fn,
                                   std::uint32_t max_wait_ms = 200,
-                                  std::uint32_t poll_ms = 1);
+                                  std::uint32_t poll_ms = 10,
+                                  const std::function<std::uint64_t()>& clock_ms_fn = nullptr);
 
 // Splits a PCM16 mono chunk into sub-frames of at most max_chunk_ms (default 60 ms,
 // always <= AudioService's 120 ms hard cap). Helper retained for unit testing;

@@ -285,17 +285,23 @@ bool WaitAndReapSuspendedCapsTask(const std::function<bool()>& is_suspended_fn,
                                   const std::function<void()>& delete_with_caps_fn,
                                   const std::function<void(std::uint32_t)>& sleep_ms_fn,
                                   std::uint32_t max_wait_ms,
-                                  std::uint32_t poll_ms) {
+                                  std::uint32_t poll_ms,
+                                  const std::function<std::uint64_t()>& clock_ms_fn) {
     if (!is_suspended_fn || !delete_with_caps_fn) {
         return false;
     }
     const std::uint32_t step = std::max<std::uint32_t>(1, poll_ms);
+    const std::uint64_t start_ms = clock_ms_fn ? clock_ms_fn() : 0;
     std::uint32_t waited_ms = 0;
     while (!is_suspended_fn()) {
-        if (waited_ms >= max_wait_ms) {
+        const std::uint64_t elapsed_ms =
+            clock_ms_fn ? (clock_ms_fn() - start_ms) : static_cast<std::uint64_t>(waited_ms);
+        if (elapsed_ms >= max_wait_ms) {
             return false;
         }
-        const std::uint32_t slice = std::min<std::uint32_t>(step, max_wait_ms - waited_ms);
+        const std::uint32_t remaining_ms =
+            static_cast<std::uint32_t>(max_wait_ms - elapsed_ms);
+        const std::uint32_t slice = std::min<std::uint32_t>(step, remaining_ms);
         if (sleep_ms_fn) {
             sleep_ms_fn(slice);
         }

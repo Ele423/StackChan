@@ -1151,7 +1151,7 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
                     vTaskDeleteWithCaps(downlink_handle);
                     downlink_handle = nullptr;
                 },
-                EspSleepMs, 200, 1);
+                EspSleepMs, 200, 10, EspNowMs);
             if (!reaped) {
                 ESP_LOGE(TAG,
                          "gemini_downlink did not enter eSuspended within 200 ms; "
