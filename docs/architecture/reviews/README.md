@@ -54,10 +54,15 @@ This directory contains the independent C1 reviews and the consolidated review d
 - **Gemini Feedback 4** — [`feedback_C1_ChatGPT_Claude_2026-12-27_Review-4.md`](feedback_C1_ChatGPT_Claude_2026-12-27_Review-4.md)  
   Records final amendments (`R4-01`–`R4-04` with Claude R4 protocol adjustments) and closes pre-implementation design rounds so PR #5 implementation begins immediately.
 
+## PR #5 implementation review
+
+9. **ChatGPT PR #5 Review 1** — [`review_C1_PR5_ChatGPT_2026-12-28_Review-1.md`](review_C1_PR5_ChatGPT_2026-12-28_Review-1.md)  
+   Read-only implementation review of PR #5 at `a016078c`. Records four high-priority issues (decoded PCM PSRAM allocation, cancellation/sink race, sink-error propagation, and shutdown timeout handling), two medium-priority items (native voice generation boundary and stale provenance), CI evidence, and the **REQUEST CHANGES / C1 WAIT** disposition.
+
 ## Current overall disposition
 
-**C1: WAIT (design closed; implementing PR #5).** All four review rounds have converged across Gemini, ChatGPT, and Claude. Do not flash Qubito until PR #5 passes its host tests and ESP-IDF CI build, the Step 2 recovery package is archived and verified, and the exact single-slot flash command is explicitly approved.
+**C1: WAIT (PR #5 implementation review requests changes).** Do not flash Qubito until the identified PR #5 issues are resolved and reviewed, the exact resulting commit passes host tests and ESP-IDF CI, the Step 2 recovery package is archived and verified, and the exact single-slot flash procedure is explicitly approved.
 
 ## Evidence boundary
 
-These review documents are design/source reviews. They do not, by themselves, establish successful CoreS3 hardware validation, authorize flashing, or imply that the proposed remediation has been implemented. Refer to the architecture status and C1 work-package documents for current implementation and test evidence.
+These review documents record design and source reviews. They do not, by themselves, establish successful CoreS3 hardware validation, authorize flashing, or imply that proposed remediation has been implemented. Refer to the architecture status and C1 work-package documents for current implementation and test evidence.
