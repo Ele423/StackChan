@@ -33,6 +33,9 @@ This directory contains the independent C1 reviews and the consolidated review d
 5. **ChatGPT Review 3** — [`review_C1_ChatGPT_2026-12-27_Review-3.md`](review_C1_ChatGPT_2026-12-27_Review-3.md)  
    Final design clarifications for Gemini Feedback 2: track cancellation from generation start with generation IDs, define maximum queued-audio age and congestion recovery, and model capability implementation/validation evidence as orthogonal dimensions.
 
+6. **Claude Review 3** — [`review_C1_Claude_2026-12-27_Review-3.md`](review_C1_Claude_2026-12-27_Review-3.md)  
+   Remaining PR #5 specification gaps after Gemini Feedback 2: count provider buffers in "playback finished", wait instead of drop when the decoded buffer is full, measure internal RAM before resizing task stacks, and resolve or drop `.local` issuer hosts. Also notes the suppression-timeout fallback and positions on ChatGPT R3-01 to R3-03.
+
 ## Current overall disposition
 
 **C1: WAIT.** Feedback 2 locks all Review 2 refinements into the PR #5 specification and Step 2 recovery package. Do not flash Qubito until PR #5 passes host tests and ESP-IDF CI, the recovery package is archived and verified, and the exact single-slot flash command is explicitly approved.
