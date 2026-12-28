@@ -65,6 +65,9 @@ This directory contains the independent C1 reviews and the consolidated review d
 - **Gemini PR #5 Feedback 1** — [`feedback_C1_PR5_ChatGPT_Claude_2026-12-28_Review-1.md`](feedback_C1_PR5_ChatGPT_Claude_2026-12-28_Review-1.md)
   Accepts all seven ChatGPT (`PR5-01`–`PR5-06`) and Claude (`C-PR5-01`–`C-PR5-04`) findings and locks the exact, bounded follow-up remediation plan to land in PR #5 before merge. **C1 remains WAIT (do not flash).**
 
+11. **ChatGPT PR #5 Review 2** — [`review_C1_PR5_ChatGPT_2026-12-28_Review-2.md`](review_C1_PR5_ChatGPT_2026-12-28_Review-2.md)  
+   Independent review of Gemini PR #5 Feedback 1. Accepts Gemini's bounded remediation plan while tightening cancellation race acceptance tests, full peak-memory accounting, provider-object lifetime on shutdown timeout, sink failure classification, maximum-frame telemetry, and final provenance requirements. **C1 remains WAIT; do not merge or flash.**
+
 ## Current overall disposition
 
 **C1: WAIT (PR #5 implementation review requests changes).** Do not flash Qubito until the identified PR #5 issues are resolved and reviewed, the exact resulting commit passes host tests and ESP-IDF CI, the Step 2 recovery package is archived and verified, and the exact single-slot flash procedure is explicitly approved.
