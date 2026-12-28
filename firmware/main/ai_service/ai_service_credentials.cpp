@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstring>
 
 namespace qubito::ai {
@@ -28,6 +29,40 @@ bool is_printable_no_space_ascii(const std::string& value) {
     return std::all_of(value.begin(), value.end(), [](unsigned char ch) {
         return ch > 0x20 && ch <= 0x7e;
     });
+}
+
+bool extract_host_from_normalized_url(const std::string& normalized, std::size_t scheme_len,
+                                      std::string& host_out) {
+    host_out.clear();
+    if (scheme_len >= normalized.size()) {
+        return false;
+    }
+    const std::size_t authority_end = normalized.find('/', scheme_len);
+    const std::string authority =
+        authority_end == std::string::npos
+            ? normalized.substr(scheme_len)
+            : normalized.substr(scheme_len, authority_end - scheme_len);
+    if (authority.empty()) {
+        return false;
+    }
+    // Reject IPv6 brackets for plain HTTP or malformed empty host/port.
+    const std::size_t colon = authority.find(':');
+    if (colon == std::string::npos) {
+        host_out = authority;
+        return !host_out.empty();
+    }
+    if (authority.find(':', colon + 1) != std::string::npos) {
+        return false;
+    }
+    host_out = authority.substr(0, colon);
+    const std::string port_str = authority.substr(colon + 1);
+    if (host_out.empty() || port_str.empty()) {
+        return false;
+    }
+    unsigned port = 0;
+    const auto res = std::from_chars(port_str.data(), port_str.data() + port_str.size(), port);
+    return res.ec == std::errc{} && res.ptr == port_str.data() + port_str.size() && port >= 1 &&
+           port <= 65535;
 }
 
 bool read_nvs_string(nvs_handle_t handle, const char* key, std::size_t max_len, std::string& out) {
@@ -62,6 +97,54 @@ std::string NormalizeIssuerUrl(const std::string& url) {
     return url.substr(start, end - start);
 }
 
+bool IsPrivateRfc1918Ipv4Host(const std::string& host) {
+    // Strictly parse dotted-quad IPv4 (no leading zeros like 010.x, no spaces).
+    std::array<unsigned, 4> octets{};
+    std::size_t pos = 0;
+    for (int part = 0; part < 4; ++part) {
+        const std::size_t dot = host.find('.', pos);
+        if (part < 3 && dot == std::string::npos) {
+            return false;
+        }
+        if (part == 3 && dot != std::string::npos) {
+            return false;
+        }
+        const std::size_t end = part < 3 ? dot : host.size();
+        const std::size_t len = end - pos;
+        if (len == 0 || len > 3) {
+            return false;
+        }
+        if (len > 1 && host[pos] == '0') {
+            return false;
+        }
+        unsigned val = 0;
+        const auto res = std::from_chars(host.data() + pos, host.data() + end, val);
+        if (res.ec != std::errc{} || res.ptr != host.data() + end || val > 255) {
+            return false;
+        }
+        octets[static_cast<std::size_t>(part)] = val;
+        pos = end + 1;
+    }
+
+    // RFC 1918 ranges only: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16.
+    // Loopback (127.0.0.0/8), link-local (169.254.0.0/16), and public IPs are rejected.
+    if (octets[0] == 10) {
+        return true;
+    }
+    if (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) {
+        return true;
+    }
+    if (octets[0] == 192 && octets[1] == 168) {
+        return true;
+    }
+    return false;
+}
+
+bool IsInsecureHttpIssuerUrl(const std::string& url) {
+    const std::string normalized = NormalizeIssuerUrl(url);
+    return normalized.rfind("http://", 0) == 0;
+}
+
 bool IsValidIssuerUrl(const std::string& url) {
     const std::string normalized = NormalizeIssuerUrl(url);
     if (normalized.empty() || normalized.size() > kIssuerUrlMax) {
@@ -70,22 +153,38 @@ bool IsValidIssuerUrl(const std::string& url) {
     if (!is_printable_no_space_ascii(normalized)) {
         return false;
     }
-    const bool is_http = normalized.rfind("http://", 0) == 0;
-    const bool is_https = normalized.rfind("https://", 0) == 0;
-    if (!is_http && !is_https) {
-        return false;
-    }
-    const std::size_t host_start = is_https ? 8 : 7;
-    if (host_start >= normalized.size()) {
-        return false;
-    }
     // Reject query strings, fragments, or userinfo credentials embedded in URLs.
     if (normalized.find('?') != std::string::npos ||
         normalized.find('#') != std::string::npos ||
         normalized.find('@') != std::string::npos) {
         return false;
     }
-    return true;
+
+    const bool is_https = normalized.rfind("https://", 0) == 0;
+    const bool is_http = normalized.rfind("http://", 0) == 0;
+    if (!is_https && !is_http) {
+        return false;
+    }
+
+    std::string host;
+    if (!extract_host_from_normalized_url(normalized, is_https ? 8 : 7, host)) {
+        return false;
+    }
+
+    if (is_http) {
+        // C3-04 / R2-04: plain HTTP is allowed ONLY for RFC 1918 private LAN IPs.
+        // Public domains/IPs, .local (no mDNS on CoreS3), and loopback are rejected.
+        return IsPrivateRfc1918Ipv4Host(host);
+    }
+
+    // HTTPS host must contain valid hostname characters and not end with ".local".
+    if (host.size() >= 6 && host.compare(host.size() - 6, 6, ".local") == 0) {
+        return false;
+    }
+    return std::all_of(host.begin(), host.end(), [](unsigned char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+               (ch >= '0' && ch <= '9') || ch == '.' || ch == '-';
+    });
 }
 
 bool IsValidDeviceBearerToken(const std::string& token) {

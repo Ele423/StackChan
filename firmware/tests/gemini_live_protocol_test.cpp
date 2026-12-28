@@ -83,9 +83,44 @@ int main() {
 
         EphemeralTokenGrant bad_grant;
         check(!ParseTokenIssuerResponse(
-                  R"({"token":"abc","wsUrl":"ws://insecure.example/ws","model":"models/gemini-live-1"})",
+                  R"({"token":"auth_tokens/ephemeral-xyz-123","wsUrl":"ws://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained","model":"models/gemini-live-1"})",
                   bad_grant),
-              "Rejects non-WSS websocket URL from issuer");
+              "Rejects non-WSS scheme");
+        check(!ParseTokenIssuerResponse(
+                  R"({"token":"auth_tokens/ephemeral-xyz-123","wsUrl":"wss://evil.example.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained","model":"models/gemini-live-1"})",
+                  bad_grant),
+              "Rejects unapproved WSS host (R2-02)");
+        check(!ParseTokenIssuerResponse(
+                  R"({"token":"auth_tokens/ephemeral-xyz-123","wsUrl":"wss://generativelanguage.googleapis.com:8443/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained","model":"models/gemini-live-1"})",
+                  bad_grant),
+              "Rejects non-default port on Gemini host (R2-02)");
+        check(!ParseTokenIssuerResponse(
+                  R"({"token":"auth_tokens/ephemeral-xyz-123","wsUrl":"wss://generativelanguage.googleapis.com/ws/wrong.path","model":"models/gemini-live-1"})",
+                  bad_grant),
+              "Rejects unapproved path on Gemini host (R2-02)");
+        check(!ParseTokenIssuerResponse(
+                  R"({"token":"auth_tokens/ephemeral-xyz-123","wsUrl":"wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=bad","model":"models/gemini-live-1"})",
+                  bad_grant),
+              "Rejects query string appended to pinned URL (R2-02)");
+        check(!ParseTokenIssuerResponse(
+                  R"({"token":"auth_tokens/ephemeral-xyz-123","wsUrl":"wss://user@generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained","model":"models/gemini-live-1"})",
+                  bad_grant),
+              "Rejects userinfo in WSS URL (R2-02)");
+        check(!ParseTokenIssuerResponse(
+                  R"({"token":"auth_tokens/ephemeral-xyz-123","wsUrl":"wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained","authHeaderName":"X-Evil","model":"models/gemini-live-1"})",
+                  bad_grant),
+              "Rejects mismatched authHeaderName (R2-02)");
+        check(!ParseTokenIssuerResponse(
+                  R"({"token":"auth_tokens/ephemeral-xyz-123","wsUrl":"wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained","authHeaderPrefix":"Bearer ","model":"models/gemini-live-1"})",
+                  bad_grant),
+              "Rejects mismatched authHeaderPrefix (R2-02)");
+        check(!ParseTokenIssuerResponse(
+                  R"({"token":"short","wsUrl":"wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained","model":"models/gemini-live-1"})",
+                  bad_grant),
+              "Rejects too-short ephemeral token (R2-02)");
+        std::string oversized(kMaxIssuerResponseBytes + 10, ' ');
+        check(!ParseTokenIssuerResponse(oversized, bad_grant),
+              "Rejects oversized issuer response JSON (R2-02)");
     }
 
     // 4. Outgoing Gemini Live JSON builders.

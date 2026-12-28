@@ -111,13 +111,16 @@ void AIServiceSettingsWorker::render() {
         make_label(_panel, "AI Model ID", 4, y); y += 18;
         const char* model_hint =
             _config.direct_cloud.provider == qubito::ai::AIProvider::GoogleGemini
-                ? "gemini-live-1 (default)"
+                ? "Managed by issuer (gemini-live-1)"
                 : "Provider model ID";
         _direct_model = make_textarea(_panel, _config.direct_cloud.model_id.c_str(), model_hint, 4, y, 96, this); y += 40;
         make_label(_panel, "Custom Model ID (optional)", 4, y); y += 18;
         _custom_model = make_textarea(_panel, _config.direct_cloud.custom_model_id.c_str(), "Custom model ID", 4, y, 96, this); y += 40;
-        make_label(_panel, "Token Issuer URL", 4, y); y += 18;
-        _endpoint = make_textarea(_panel, _config.direct_cloud.endpoint.c_str(), "http(s)://issuer:8080", 4, y, 192, this); y += 40;
+        make_label(_panel, "Token Issuer URL (HTTPS preferred)", 4, y); y += 18;
+        _endpoint = make_textarea(_panel, _config.direct_cloud.endpoint.c_str(), "https://issuer-host", 4, y, 192, this); y += 40;
+        if (qubito::ai::IsInsecureHttpIssuerUrl(_config.direct_cloud.endpoint)) {
+            make_label(_panel, "Warning: insecure LAN HTTP issuer", 4, y); y += 20;
+        }
         make_label(_panel, "Device Auth Token (not API key)", 4, y); y += 18;
         const char* tok_hint = _has_device_credentials ? "Saved (leave blank to keep)" : "Enter device bearer token";
         _device_token = make_textarea(_panel, "", tok_hint, 4, y, 256, this, true); y += 40;
@@ -181,7 +184,7 @@ void AIServiceSettingsWorker::save() {
             creds.issuer_url = _config.direct_cloud.endpoint;
             creds.device_token = entered_token;
             if (!qubito::ai::SaveDeviceIssuerCredentials(creds)) {
-                lv_label_set_text(_status, "Invalid issuer URL or token (do not enter AIza key)");
+                lv_label_set_text(_status, "Invalid URL (HTTPS or LAN IP) or token");
                 return;
             }
             lv_textarea_set_text(_device_token, "");
@@ -191,7 +194,7 @@ void AIServiceSettingsWorker::save() {
                 existing.issuer_url != qubito::ai::NormalizeIssuerUrl(_config.direct_cloud.endpoint)) {
                 existing.issuer_url = _config.direct_cloud.endpoint;
                 if (!qubito::ai::SaveDeviceIssuerCredentials(existing)) {
-                    lv_label_set_text(_status, "Invalid Token Issuer URL");
+                    lv_label_set_text(_status, "Invalid URL (use HTTPS or private LAN IP)");
                     return;
                 }
             }
@@ -201,7 +204,12 @@ void AIServiceSettingsWorker::save() {
     }
 
     if (qubito::ai::SaveQubitoAIConfig(_config)) {
-        lv_label_set_text(_status, "Saved locally");
+        if (_page == Page::DirectCloud &&
+            qubito::ai::IsInsecureHttpIssuerUrl(_config.direct_cloud.endpoint)) {
+            lv_label_set_text(_status, "Saved (Warning: insecure LAN HTTP issuer)");
+        } else {
+            lv_label_set_text(_status, "Saved locally");
+        }
     } else {
         lv_label_set_text(_status, "Save failed; check field lengths and retry");
     }

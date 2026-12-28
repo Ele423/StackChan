@@ -25,24 +25,54 @@ constexpr EventBits_t kEventWsDisconnected = (1 << 1);
 constexpr EventBits_t kEventGoAway = (1 << 2);
 constexpr EventBits_t kEventStopRequested = (1 << 3);
 constexpr EventBits_t kEventTaskExited = (1 << 4);
+constexpr EventBits_t kEventDownlinkExited = (1 << 5);
+constexpr EventBits_t kEventStreamFailure = (1 << 6);
 
+// C3-03 / R4-04: Keep gemini_live at 12 KiB until E4 HWM measurements justify changes.
+// gemini_downlink is sized at 8 KiB provisionally and logs its HWM on CoreS3.
 constexpr std::uint32_t kSessionTaskStackBytes = 12288;
+constexpr std::uint32_t kDownlinkTaskStackBytes = 8192;
 constexpr UBaseType_t kSessionTaskPriority = 4;
-constexpr BaseType_t kSessionTaskCore = 0;  // Keep network/JSON off Core 1 (AFE/Opus audio).
+constexpr UBaseType_t kDownlinkTaskPriority = 4;
+constexpr BaseType_t kNetworkTaskCore = 0;  // Keep network/JSON off Core 1 (AFE/Opus audio).
+
 constexpr std::uint32_t kHttpTimeoutMs = 10000;
 constexpr std::uint32_t kSetupWaitTimeoutMs = 10000;
 constexpr std::uint32_t kSntpWaitMaxMs = 5000;
 constexpr std::uint32_t kCapturePopTimeoutMs = 40;
 constexpr std::int64_t kTelemetryIntervalUs = 15LL * 1000 * 1000;
 constexpr std::time_t kMinValidEpochSeconds = 1700000000;  // 2023-11-14 sanity floor for TLS.
-constexpr std::size_t kWsReceiveBufferBytes = 8192;
+
+std::uint64_t EspNowMs() {
+    return static_cast<std::uint64_t>(esp_timer_get_time() / 1000);
+}
+
+void EspSleepMs(std::uint32_t ms) {
+    if (ms > 0) {
+        vTaskDelay(pdMS_TO_TICKS(ms));
+    }
+}
+
+void* PsramAlloc(std::size_t bytes) {
+    return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
+void PsramFree(void* ptr) {
+    if (ptr != nullptr) {
+        heap_caps_free(ptr);
+    }
+}
+
+std::size_t PsramFreeBytes() {
+    return heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
 
 }  // namespace
 
 GeminiLiveProvider::GeminiLiveProvider() {
     session_events_ = xEventGroupCreate();
     if (session_events_ != nullptr) {
-        xEventGroupSetBits(session_events_, kEventTaskExited);
+        xEventGroupSetBits(session_events_, kEventTaskExited | kEventDownlinkExited);
     }
 }
 
@@ -50,7 +80,14 @@ GeminiLiveProvider::~GeminiLiveProvider() {
     if (app_ != nullptr) {
         app_->SetExternalActionHandler(nullptr);
     }
-    requestSessionStop(true);
+    // PR5-04 / R2-03: Wait past the full 10 s HTTP timeout and fail closed until both
+    // session and downlink tasks have definitively exited so no task can dereference this
+    // or session_events_ after destruction.
+    if (!requestSessionStop(true, kHttpTimeoutMs + 2000)) {
+        ESP_LOGE(TAG, "Shutdown wait exceeded %u ms in destructor; waiting fail-closed for tasks",
+                 static_cast<unsigned>(kHttpTimeoutMs + 2000));
+        lifecycle_gate_.WaitUntilAllExited(50);
+    }
     if (session_events_ != nullptr) {
         vEventGroupDelete(session_events_);
         session_events_ = nullptr;
@@ -62,16 +99,28 @@ GeminiLiveProvider::~GeminiLiveProvider() {
 }
 
 VoiceCapabilityMatrix GeminiLiveProvider::voiceCapabilities() const {
+    // R3-03 / R4-03: Report orthogonal code-level evidence honestly.
+    // device_verified remains false until E4 physical CoreS3 validation passes;
+    // build/test provenance is recorded in gemini-live-work-package.md.
+    CapabilityEvidence impl_and_host;
+    impl_and_host.documented = true;
+    impl_and_host.implemented = true;
+    impl_and_host.host_tested = true;
+    impl_and_host.build_verified = false;
+    impl_and_host.device_verified = false;
+
+    CapabilityEvidence impl_only = CapabilityEvidence::ImplementedOnly();
+
     VoiceCapabilityMatrix caps;
-    caps.native_session = CapabilityStatus::Verified;
-    caps.audio_input = CapabilityStatus::Verified;
-    caps.audio_output = CapabilityStatus::Verified;
-    caps.audio_formats = CapabilityStatus::Verified;
-    caps.transport_auth = CapabilityStatus::Verified;
-    caps.streaming_input = CapabilityStatus::Verified;
-    caps.streaming_output = CapabilityStatus::Verified;
-    caps.interruption = CapabilityStatus::Configured;
-    caps.continuity = CapabilityStatus::Configured;
+    caps.native_session = impl_and_host;
+    caps.audio_input = impl_only;
+    caps.audio_output = impl_and_host;
+    caps.audio_formats = impl_and_host;
+    caps.transport_auth = impl_and_host;
+    caps.streaming_input = impl_only;
+    caps.streaming_output = impl_and_host;
+    caps.interruption = impl_and_host;
+    caps.continuity = impl_only;
     return caps;
 }
 
@@ -88,7 +137,8 @@ AIServiceResult GeminiLiveProvider::initialize(const AIServiceConfig& config,
     }
 
     const auto resolution =
-        ResolveVoiceMode(VoiceModePreference::NativeRealtime, voiceCapabilities());
+        ResolveVoiceMode(VoiceModePreference::NativeRealtime, voiceCapabilities(),
+                         CapabilityReadinessGate::ImplementedForValidation);
     if (!resolution.ok()) {
         ESP_LOGE(TAG, "Voice mode resolution failed: %s", resolution.reason.c_str());
         return AIServiceResult::Unsupported;
@@ -104,8 +154,13 @@ AIServiceResult GeminiLiveProvider::initialize(const AIServiceConfig& config,
         creds.issuer_url = NormalizeIssuerUrl(config.endpoint);
     }
     if (!IsValidIssuerUrl(creds.issuer_url) || !IsValidDeviceBearerToken(creds.device_token)) {
-        ESP_LOGW(TAG, "Gemini Live credentials not configured (set Token Issuer URL and Device Token in Setup)");
+        ESP_LOGW(TAG, "Gemini Live credentials not configured (set HTTPS or LAN IP issuer URL & Device Token in Setup)");
         return AIServiceResult::InvalidArgument;
+    }
+
+    if (IsInsecureHttpIssuerUrl(creds.issuer_url)) {
+        ESP_LOGW(TAG, "Using temporary insecure LAN HTTP issuer (%s); move to HTTPS before off-LAN use",
+                 RedactUrlForLog(creds.issuer_url).c_str());
     }
 
     {
@@ -134,13 +189,14 @@ AIServiceResult GeminiLiveProvider::connect() {
     if (!initialized_.load()) {
         return AIServiceResult::NotInitialized;
     }
+    if (lifecycle_gate_.IsShutdownFaulted()) {
+        scheduleAlert("Gemini Live", "Audio stuck — please restart Qubito", "warning");
+        return AIServiceResult::InvalidState;
+    }
 
     armed_.store(true);
     setState(AIServiceState::Connected);
 
-    // If Wi-Fi was already connected before Application::Initialize(), bring the
-    // state machine cleanly to Idle via its legal Starting -> Activating -> Idle path
-    // so StackChan touch/button triggers and audio route leases are immediately ready.
     if (WifiManager::GetInstance().IsConnected() && app_ != nullptr) {
         auto* const app = app_;
         app_->Schedule([app]() {
@@ -167,37 +223,41 @@ AIServiceResult GeminiLiveProvider::startListening() {
     if (!initialized_.load()) {
         return AIServiceResult::NotInitialized;
     }
+    // PR5-04 / R2-03 / Claude §2.3: Refuse restarts fail-closed if a prior task join timed out.
+    if (lifecycle_gate_.IsShutdownFaulted()) {
+        ESP_LOGE(TAG, "Refusing startListening: prior shutdown timed out; restart required");
+        scheduleAlert("Gemini Live", "Audio stuck — please restart Qubito", "warning");
+        return AIServiceResult::InvalidState;
+    }
     if (!WifiManager::GetInstance().IsConnected()) {
         scheduleAlert("Gemini Live", "Wi-Fi not connected", "cloud_off");
         return AIServiceResult::InvalidState;
     }
 
-    // If a session is already running, treat startListening as barge-in / resume capture.
     if (session_running_.load()) {
+        abortConversation();
         const std::uint32_t lease = active_lease_id_.load();
         const std::uint32_t sid = active_session_id_.load();
-        if (lease != 0 && sid != 0 && app_ != nullptr) {
-            auto& audio = app_->GetAudioService();
-            const std::uint32_t prev_turn = playback_turn_id_.fetch_add(1);
-            audio.CancelExternalPlayback(lease, sid, prev_turn);
-            turn_complete_pending_.store(false);
-            if (!capture_enabled_.exchange(true)) {
-                const std::uint32_t cap_turn = capture_turn_id_.fetch_add(1) + 1;
-                audio.StartExternalCapture(lease, sid, cap_turn);
-            }
-            scheduleDeviceState(kDeviceStateListening);
-            setState(AIServiceState::Listening);
+        if (lease != 0 && sid != 0 && app_ != nullptr && !capture_enabled_.exchange(true)) {
+            const std::uint32_t cap_turn = capture_turn_id_.fetch_add(1) + 1;
+            app_->GetAudioService().StartExternalCapture(lease, sid, cap_turn);
         }
         return AIServiceResult::Ok;
     }
 
-    // Wait briefly if a previous session task is still winding down.
-    if ((xEventGroupGetBits(session_events_) & kEventTaskExited) == 0) {
-        xEventGroupWaitBits(session_events_, kEventTaskExited, pdFALSE, pdTRUE, pdMS_TO_TICKS(1500));
-        if ((xEventGroupGetBits(session_events_) & kEventTaskExited) == 0) {
+    if (!lifecycle_gate_.CanStartNewSession()) {
+        // PR5-R3-01 / Claude §3.6: Wait on the lifecycle gate with a non-latching wait so
+        // startListening() never observes event bits before the gate transitions to idle and
+        // never falsely latches shutdown_faulted_ on a brief busy timeout.
+        lifecycle_gate_.WaitForIdle(1500);
+    }
+    if (!lifecycle_gate_.TryBeginSession()) {
+        if (lifecycle_gate_.IsShutdownFaulted()) {
+            scheduleAlert("Gemini Live", "Audio stuck — please restart Qubito", "warning");
+        } else {
             ESP_LOGW(TAG, "Previous Gemini session still shutting down");
-            return AIServiceResult::InvalidState;
         }
+        return AIServiceResult::InvalidState;
     }
 
     std::uint32_t session_id = next_session_id_.fetch_add(1);
@@ -209,7 +269,7 @@ AIServiceResult GeminiLiveProvider::startListening() {
     session_running_.store(true);
     xEventGroupClearBits(session_events_, kEventSetupComplete | kEventWsDisconnected |
                                               kEventGoAway | kEventStopRequested |
-                                              kEventTaskExited);
+                                              kEventTaskExited | kEventStreamFailure);
 
     struct TaskArgs {
         GeminiLiveProvider* self;
@@ -218,18 +278,21 @@ AIServiceResult GeminiLiveProvider::startListening() {
     auto* args = new TaskArgs{this, session_id};
     BaseType_t created = xTaskCreatePinnedToCore(
         [](void* raw) {
-            std::unique_ptr<TaskArgs> task_args(static_cast<TaskArgs*>(raw));
-            task_args->self->runSessionTask(task_args->session_id);
+            auto* task_args = static_cast<TaskArgs*>(raw);
+            GeminiLiveProvider* self = task_args->self;
+            const std::uint32_t sid = task_args->session_id;
+            delete task_args;
+            self->runSessionTask(sid);
             vTaskDelete(nullptr);
         },
         "gemini_live", kSessionTaskStackBytes, args, kSessionTaskPriority, &session_task_handle_,
-        kSessionTaskCore);
+        kNetworkTaskCore);
     if (created != pdPASS) {
         delete args;
         session_running_.store(false);
-        xEventGroupSetBits(session_events_, kEventTaskExited);
         ESP_LOGE(TAG, "Failed to create gemini_live session task");
         scheduleAlert("Gemini Live", "Low memory starting session", "warning");
+        publishSessionExit();
         return AIServiceResult::InvalidState;
     }
 
@@ -251,8 +314,9 @@ AIServiceResult GeminiLiveProvider::sendAudio(const AudioFrame& frame) {
     if (!initialized_.load()) {
         return AIServiceResult::NotInitialized;
     }
-    if (!session_running_.load() || frame.encoding != AudioEncoding::PcmS16Le ||
-        frame.channels != 1 || (frame.data.size() % 2) != 0) {
+    if (lifecycle_gate_.IsShutdownFaulted() || !session_running_.load() ||
+        frame.encoding != AudioEncoding::PcmS16Le || frame.channels != 1 ||
+        (frame.data.size() % 2) != 0) {
         return AIServiceResult::InvalidArgument;
     }
 
@@ -271,9 +335,19 @@ AIServiceResult GeminiLiveProvider::sendText(const std::string& text) {
     if (!initialized_.load()) {
         return AIServiceResult::NotInitialized;
     }
+    if (lifecycle_gate_.IsShutdownFaulted() || !session_running_.load()) {
+        return AIServiceResult::InvalidState;
+    }
     if (text.empty()) {
         return AIServiceResult::InvalidArgument;
     }
+
+    // R4-01: Allocate explicit client generation ID before sending a text turn.
+    {
+        std::lock_guard<std::mutex> lock(tracker_mutex_);
+        cancellation_tracker_.BeginClientGeneration();
+    }
+
     const std::string payload = BuildGeminiClientTextTurnJson(text);
     std::lock_guard<std::mutex> lock(ws_mutex_);
     if (!websocket_ || !websocket_->IsConnected()) {
@@ -286,24 +360,48 @@ AIServiceResult GeminiLiveProvider::abortConversation() {
     if (!initialized_.load()) {
         return AIServiceResult::NotInitialized;
     }
-    if (!session_running_.load()) {
+    if (lifecycle_gate_.IsShutdownFaulted() || !session_running_.load()) {
         return AIServiceResult::InvalidState;
+    }
+
+    // F5 / R2-03 / Claude §3.1: Consult generation-aware cancellation state machine.
+    AbortDecision decision;
+    {
+        std::lock_guard<std::mutex> lock(tracker_mutex_);
+        decision = cancellation_tracker_.OnLocalAbort(EspNowMs());
+    }
+
+    // PR5-02 / Claude §2.1 & §2.2:
+    // 1. Raise provider cancellation floor BEFORE calling AudioService::CancelExternalPlayback
+    //    so any in-flight sink submission sees the raised floor and classifies kStaleSession as
+    //    a quiet cancelled drop (never a session failure).
+    // 2. When cancelled_generation_id == 0 (no reply has arrived yet), flush only provider queues
+    //    and SKIP CancelExternalPlayback so turn_id == 0 (external_cancel_all_) is never set
+    //    mid-session.
+    const std::uint32_t cancelled_gen = decision.cancelled_generation_id;
+    if (auto pipe = activePipeline()) {
+        if (cancelled_gen != 0) {
+            pipe->FlushGeneration(cancelled_gen);
+        } else {
+            pipe->FlushAllAudio();
+        }
     }
 
     const std::uint32_t lease = active_lease_id_.load();
     const std::uint32_t sid = active_session_id_.load();
     if (lease != 0 && sid != 0 && app_ != nullptr) {
-        const std::uint32_t cancelled_turn = playback_turn_id_.fetch_add(1);
-        app_->GetAudioService().CancelExternalPlayback(lease, sid, cancelled_turn);
-        turn_complete_pending_.store(false);
+        if (cancelled_gen != 0) {
+            app_->GetAudioService().CancelExternalPlayback(lease, sid, cancelled_gen);
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             ++metrics_.barge_in_count;
         }
         scheduleDeviceState(kDeviceStateListening);
         setState(AIServiceState::Listening);
-        ESP_LOGI(TAG, "Barge-in: cancelled playback turn %lu",
-                 static_cast<unsigned long>(cancelled_turn));
+        ESP_LOGI(TAG, "Local abort: gen=%lu suppress=%d cancel_audio=%d",
+                 static_cast<unsigned long>(cancelled_gen),
+                 decision.armed_suppression ? 1 : 0, cancelled_gen != 0 ? 1 : 0);
     }
     return AIServiceResult::Ok;
 }
@@ -450,9 +548,7 @@ bool GeminiLiveProvider::waitForSntpTimeSync(std::uint32_t max_wait_ms) {
         vTaskDelay(pdMS_TO_TICKS(100));
         waited += 100;
     }
-    ESP_LOGW(TAG, "SNTP time still unsynchronized (%lld); TLS cert validation may fail",
-             static_cast<long long>(std::time(nullptr)));
-    return false;
+    return std::time(nullptr) >= kMinValidEpochSeconds;
 }
 
 bool GeminiLiveProvider::mintEphemeralToken(EphemeralTokenGrant& grant, std::string& error_out) {
@@ -484,17 +580,34 @@ bool GeminiLiveProvider::mintEphemeralToken(EphemeralTokenGrant& grant, std::str
     http->SetHeader("Authorization", "Bearer " + device_token);
     http->SetContent(BuildTokenIssuerRequestJson(voice_name));
 
-    // Wipe local copy of device token immediately after passing to HTTP header.
     for (char& ch : device_token) {
         ch = '\0';
     }
     device_token.clear();
 
+    if (stop_requested_.load()) {
+        error_out = "Session stopped";
+        return false;
+    }
+
     ESP_LOGI(TAG, "Requesting ephemeral token from %s", RedactUrlForLog(endpoint).c_str());
     auto opened = http->Open("POST", endpoint);
     if (!opened) {
-        error_out = "Token issuer unreachable";
-        ESP_LOGE(TAG, "Token issuer Open() failed: %s", opened.error().ToString().c_str());
+        const std::string err_str = opened.error().ToString();
+        // C3-04: Surface a specific host-not-found error when DNS resolution fails.
+        if (err_str.find("DNS") != std::string::npos || err_str.find("dns") != std::string::npos ||
+            err_str.find("host") != std::string::npos) {
+            error_out = "Issuer host not found";
+        } else {
+            error_out = "Token issuer unreachable";
+        }
+        ESP_LOGE(TAG, "Token issuer Open() failed: %s", err_str.c_str());
+        return false;
+    }
+
+    if (stop_requested_.load()) {
+        http->Close();
+        error_out = "Session stopped";
         return false;
     }
 
@@ -503,6 +616,12 @@ bool GeminiLiveProvider::mintEphemeralToken(EphemeralTokenGrant& grant, std::str
         http->Close();
         error_out = "Token issuer status error";
         ESP_LOGE(TAG, "Token issuer status failed: %s", status.error().ToString().c_str());
+        return false;
+    }
+
+    if (stop_requested_.load()) {
+        http->Close();
+        error_out = "Session stopped";
         return false;
     }
 
@@ -526,8 +645,8 @@ bool GeminiLiveProvider::mintEphemeralToken(EphemeralTokenGrant& grant, std::str
     }
 
     if (!ParseTokenIssuerResponse(response_body, grant)) {
-        error_out = "Invalid token issuer response";
-        ESP_LOGE(TAG, "Failed to parse ephemeral token grant JSON (len=%u)",
+        error_out = "Issuer response failed pinning/validation";
+        ESP_LOGE(TAG, "Failed to validate ephemeral token grant JSON (len=%u)",
                  static_cast<unsigned>(response_body.size()));
         return false;
     }
@@ -539,8 +658,8 @@ bool GeminiLiveProvider::mintEphemeralToken(EphemeralTokenGrant& grant, std::str
     return true;
 }
 
-void GeminiLiveProvider::handleIncomingWsData(const char* data, std::size_t len, bool binary) {
-    (void)binary;  // Gemini Live may send UTF-8 JSON in text or binary frames.
+void GeminiLiveProvider::processRawServerFrame(
+    const char* data, std::size_t len, const GeminiDownlinkPipeline::SinkSubmitFn& drain_sink) {
     if (data == nullptr || len == 0 || stop_requested_.load()) {
         return;
     }
@@ -583,20 +702,37 @@ void GeminiLiveProvider::handleIncomingWsData(const char* data, std::size_t len,
     const std::uint32_t lease = active_lease_id_.load();
     const std::uint32_t sid = active_session_id_.load();
 
-    if (event.interrupted && lease != 0 && sid != 0 && app_ != nullptr) {
-        const std::uint32_t cancelled_turn = playback_turn_id_.fetch_add(1);
-        app_->GetAudioService().CancelExternalPlayback(lease, sid, cancelled_turn);
-        turn_complete_pending_.store(false);
+    auto pipe = activePipeline();
+    if (event.interrupted) {
+        TerminalDecision term;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            ++metrics_.barge_in_count;
+            std::lock_guard<std::mutex> lock(tracker_mutex_);
+            term = cancellation_tracker_.OnServerTerminalEvent(TerminalEventKind::kInterrupted);
         }
-        scheduleDeviceState(kDeviceStateListening);
-        setState(AIServiceState::Listening);
-        ESP_LOGI(TAG, "Gemini server interrupted playback turn %lu",
-                 static_cast<unsigned long>(cancelled_turn));
+        if (pipe) {
+            if (term.generation_id != 0) {
+                pipe->FlushGeneration(term.generation_id);
+            } else {
+                pipe->FlushAllAudio();
+            }
+        }
+        if (lease != 0 && sid != 0 && app_ != nullptr) {
+            // Claude §2.2: Never pass turn_id == 0 (cancel-all) mid-session.
+            if (term.generation_id != 0) {
+                app_->GetAudioService().CancelExternalPlayback(lease, sid, term.generation_id);
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++metrics_.barge_in_count;
+            }
+            scheduleDeviceState(kDeviceStateListening);
+            setState(AIServiceState::Listening);
+            ESP_LOGI(TAG, "Gemini server interrupted playback (gen=%lu)",
+                     static_cast<unsigned long>(term.generation_id));
+        }
     }
 
+    // Input/output transcriptions (Claude R4: inputTranscription does NOT open a model generation).
     if (!event.input_transcript.empty()) {
         ESP_LOGD(TAG, "User transcript chunk (len=%u)",
                  static_cast<unsigned>(event.input_transcript.size()));
@@ -608,59 +744,211 @@ void GeminiLiveProvider::handleIncomingWsData(const char* data, std::size_t len,
         scheduleDisplayMessage("assistant", event.output_transcript);
     }
 
-    if (!event.audio_chunks.empty() && lease != 0 && sid != 0 && app_ != nullptr) {
-        auto& audio = app_->GetAudioService();
-        const std::uint32_t turn_id = playback_turn_id_.load();
-        const std::uint32_t native_rate = native_playback_rate_hz_.load();
+    // R4-01 + Claude R4 + PR5-05: Voice generation opens on ANY serverContent.modelTurn,
+    // even when that event contains no audio chunks yet.
+    if (event.has_model_turn) {
+        std::uint32_t gen_id = 0;
+        bool accept_audio = false;
+        {
+            std::lock_guard<std::mutex> lock(tracker_mutex_);
+            accept_audio = cancellation_tracker_.OnServerModelTurn(EspNowMs(), gen_id);
+        }
 
-        for (auto& chunk : event.audio_chunks) {
-            {
+        if (!event.audio_chunks.empty() && pipe) {
+            if (!accept_audio) {
                 std::lock_guard<std::mutex> lock(mutex_);
-                ++metrics_.downlink_chunks_received;
-                if (!metrics_.raw_mime_logged) {
-                    metrics_.raw_mime_logged = true;
-                    ESP_LOGI(TAG, "Observed raw Gemini output audio metadata: mimeType=%s rate=%luHz samples=%u",
-                             chunk.mime_type.c_str(),
-                             static_cast<unsigned long>(chunk.sample_rate_hz),
-                             static_cast<unsigned>(chunk.pcm.size()));
+                metrics_.downlink_chunks_suppressed +=
+                    static_cast<std::uint32_t>(event.audio_chunks.size());
+            } else {
+                const std::uint32_t native_rate = native_playback_rate_hz_.load();
+                for (const auto& chunk : event.audio_chunks) {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        ++metrics_.downlink_chunks_received;
+                        if (!metrics_.raw_mime_logged) {
+                            metrics_.raw_mime_logged = true;
+                            ESP_LOGI(TAG,
+                                     "Observed raw Gemini output audio metadata: mimeType=%s rate=%luHz samples=%u",
+                                     chunk.mime_type.c_str(),
+                                     static_cast<unsigned long>(chunk.sample_rate_hz),
+                                     static_cast<unsigned>(chunk.pcm.size()));
+                        }
+                    }
+
+                    if (chunk.sample_rate_hz != native_rate && chunk.sample_rate_hz != 16000) {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        ++metrics_.downlink_format_mismatches;
+                        ESP_LOGW(TAG, "Unsupported Gemini output rate %lu Hz (native=%lu Hz)",
+                                 static_cast<unsigned long>(chunk.sample_rate_hz),
+                                 static_cast<unsigned long>(native_rate));
+                        continue;
+                    }
+
+                    // F3 / C3-02 / PR5-01 / R2-02: Streams one 60 ms PSRAM frame at a time and
+                    // waits (never drops) if the 12 s PSRAM buffer is full, keeping AudioService
+                    // fed via drain_sink and propagating backpressure cleanly to TCP.
+                    if (!pipe->PushDecodedFramesWait(gen_id, chunk.sample_rate_hz, chunk.pcm,
+                                                     drain_sink)) {
+                        break;
+                    }
                 }
-            }
-
-            if (chunk.sample_rate_hz != native_rate && chunk.sample_rate_hz != 16000) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                ++metrics_.downlink_format_mismatches;
-                ESP_LOGW(TAG, "Unsupported Gemini output rate %lu Hz (native=%lu Hz)",
-                         static_cast<unsigned long>(chunk.sample_rate_hz),
-                         static_cast<unsigned long>(native_rate));
-                continue;
-            }
-
-            if (state_.load() != AIServiceState::Speaking) {
-                scheduleDeviceState(kDeviceStateSpeaking);
-                setState(AIServiceState::Speaking);
-            }
-
-            const std::uint32_t seq = playback_sequence_.fetch_add(1) + 1;
-            const auto res = audio.SubmitExternalPcm(
-                lease, sid, turn_id, seq, chunk.sample_rate_hz,
-                static_cast<std::uint64_t>(esp_timer_get_time()), std::move(chunk.pcm));
-
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (res == ExternalAudioWriteResult::kAccepted) {
-                ++metrics_.downlink_chunks_accepted;
-            } else if (res == ExternalAudioWriteResult::kWouldBlock) {
-                ++metrics_.downlink_chunks_dropped;
-            } else if (res == ExternalAudioWriteResult::kUnsupportedFormat) {
-                ++metrics_.downlink_format_mismatches;
             }
         }
     }
 
+    if (event.generation_complete) {
+        std::lock_guard<std::mutex> lock(tracker_mutex_);
+        cancellation_tracker_.OnServerTerminalEvent(TerminalEventKind::kGenerationComplete);
+    }
+
     if (event.turn_complete) {
-        turn_complete_pending_.store(true);
+        TerminalDecision term;
+        {
+            std::lock_guard<std::mutex> lock(tracker_mutex_);
+            term = cancellation_tracker_.OnServerTerminalEvent(TerminalEventKind::kTurnComplete);
+        }
+        if (pipe && !term.ignored_stale) {
+            pipe->SetTurnCompletePending(true);
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         ++metrics_.turns_completed;
     }
+}
+
+void GeminiLiveProvider::runDownlinkTask(std::uint32_t session_id) {
+    auto& audio = app_->GetAudioService();
+    auto pipe = activePipeline();
+    ManagedByteBuffer raw_frame;
+    std::uint32_t pending_seq = 0;
+    std::uint32_t pending_turn_id = 0;
+
+    auto sink_submit = [&](DecodedPcmFrame& frame) -> SinkWriteResult {
+        const std::uint32_t lease = active_lease_id_.load();
+        const std::uint32_t sid = active_session_id_.load();
+        if (lease == 0 || sid == 0 || stop_requested_.load()) {
+            return SinkWriteResult::kClosed;
+        }
+
+        // PR5-02 / C-PR5-02 / R2-01: Drop cancelled generations before touching AudioService.
+        if (pipe && pipe->IsGenerationCancelled(frame.generation_id)) {
+            pending_seq = 0;
+            return SinkWriteResult::kDroppedCancelled;
+        }
+
+        if (state_.load() != AIServiceState::Speaking) {
+            scheduleDeviceState(kDeviceStateSpeaking);
+            setState(AIServiceState::Speaking);
+        }
+
+        // PR5-02 / R2-01: Bind AudioService turn_id directly to immutable frame.generation_id
+        // (session-scoped monotonic 1, 2, 3..., reset on ReleaseExternalAudioRoute).
+        const std::uint32_t turn_id = frame.generation_id;
+        if (pending_seq == 0 || pending_turn_id != turn_id) {
+            pending_turn_id = turn_id;
+            pending_seq = playback_sequence_.fetch_add(1) + 1;
+        }
+
+        // Single transient <= 60 ms (<= 2,880 B) handoff vector for AudioService API
+        // (placed in PSRAM via CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512).
+        std::vector<std::int16_t> pcm_vec(frame.pcm.data(),
+                                          frame.pcm.data() + frame.pcm.sample_count());
+        const auto res = audio.SubmitExternalPcm(
+            lease, sid, turn_id, pending_seq, frame.sample_rate_hz,
+            static_cast<std::uint64_t>(esp_timer_get_time()), std::move(pcm_vec));
+
+        switch (res) {
+            case ExternalAudioWriteResult::kAccepted:
+                pending_seq = 0;
+                return SinkWriteResult::kAccepted;
+            case ExternalAudioWriteResult::kWouldBlock:
+                // frame.pcm (ManagedPcmBuffer) stays intact; keep same pending_seq for retry.
+                return SinkWriteResult::kWouldBlock;
+            case ExternalAudioWriteResult::kClosed:
+                pending_seq = 0;
+                return SinkWriteResult::kClosed;
+            case ExternalAudioWriteResult::kStaleSession:
+                pending_seq = 0;
+                // Claude §2.1 / R2-01 / R2-04: AudioService returns kStaleSession BOTH when
+                // turn_id <= external_cancelled_turn_id_ (expected after concurrent abort) AND
+                // when lease/session is gone (real failure). Split via cancelled generation floor.
+                if (pipe && pipe->IsGenerationCancelled(frame.generation_id)) {
+                    return SinkWriteResult::kDroppedCancelled;
+                }
+                return SinkWriteResult::kClosed;
+            case ExternalAudioWriteResult::kUnsupportedFormat:
+                pending_seq = 0;
+                return SinkWriteResult::kError;
+        }
+        return SinkWriteResult::kError;
+    };
+
+    while (!stop_requested_.load() && pipe != nullptr) {
+        if (pipe->HasStreamFailure()) {
+            xEventGroupSetBits(session_events_, kEventStreamFailure);
+            break;
+        }
+
+        if (!pipe->IsDecodedBufferEmpty()) {
+            if (!pipe->DrainDecodedToSink(sink_submit, false)) {
+                if (pipe->HasStreamFailure()) {
+                    xEventGroupSetBits(session_events_, kEventStreamFailure);
+                }
+                break;
+            }
+        }
+
+        // C3-02: Only pop the next raw WS frame when decoded PSRAM buffer has room for a full
+        // decoded WS frame; otherwise pause inbox consumption so backpressure propagates cleanly
+        // to raw_inbox -> OnData 500 ms wait -> TCP flow control while AudioService drains.
+        const bool has_decoded_headroom = pipe->DecodedBufferFreeBytes() >= kMaxWsFrameBytes;
+        const std::uint32_t pop_wait_ms = pipe->IsDecodedBufferEmpty() ? 20 : 5;
+        if (has_decoded_headroom && pipe->PopRawFrame(raw_frame, pop_wait_ms)) {
+            processRawServerFrame(raw_frame.data(), raw_frame.size(), sink_submit);
+        } else if (!pipe->IsDecodedBufferEmpty()) {
+            vTaskDelay(pdMS_TO_TICKS(kSinkRetrySliceMs));
+        }
+
+        // C3-01: Transition Speaking -> Listening ONLY when turnComplete received AND
+        // inbox empty AND decoded buffer empty AND AudioService idle.
+        if (pipe->IsReplyPlaybackFinished(audio.IsPlaybackIdle())) {
+            pipe->SetTurnCompletePending(false);
+            pending_seq = 0;
+            if (state_.load() == AIServiceState::Speaking) {
+                scheduleDeviceState(kDeviceStateListening);
+                setState(AIServiceState::Listening);
+            }
+        }
+
+        const UBaseType_t hwm_words = uxTaskGetStackHighWaterMark(nullptr);
+        downlink_stack_hwm_bytes_.store(
+            static_cast<std::uint32_t>(hwm_words * sizeof(StackType_t)));
+    }
+
+    (void)session_id;
+    downlink_task_handle_ = nullptr;
+    // PR5-R3-01 / Claude §3.6: Publish event bit first, then mark gate exited as final access.
+    publishDownlinkExit();
+}
+
+void GeminiLiveProvider::publishDownlinkExit() {
+    lifecycle_gate_.PublishAndMarkDownlinkExited([this]() {
+        if (session_events_ != nullptr) {
+            xEventGroupSetBits(session_events_, kEventDownlinkExited);
+        }
+    });
+}
+
+void GeminiLiveProvider::publishSessionExit() {
+    lifecycle_gate_.PublishAndMarkSessionExited([this]() {
+        if (session_events_ != nullptr) {
+            xEventGroupSetBits(session_events_, kEventTaskExited);
+        }
+    });
+}
+
+std::shared_ptr<GeminiDownlinkPipeline> GeminiLiveProvider::activePipeline() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pipeline_;
 }
 
 void GeminiLiveProvider::logResourceTelemetry(const char* phase, std::uint32_t session_id,
@@ -670,23 +958,43 @@ void GeminiLiveProvider::logResourceTelemetry(const char* phase, std::uint32_t s
     const std::size_t min_free_internal =
         heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     const std::size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    const UBaseType_t stack_hwm_words = uxTaskGetStackHighWaterMark(nullptr);
+    const UBaseType_t live_hwm_bytes =
+        static_cast<UBaseType_t>(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t));
+    const std::uint32_t dl_hwm_bytes = downlink_stack_hwm_bytes_.load();
     const std::uint32_t cap_drops =
         app_ != nullptr ? app_->GetAudioService().GetExternalCaptureDropCount() : 0;
+    auto pipe = activePipeline();
+    const PipelineTelemetry pt = pipe ? pipe->Telemetry() : PipelineTelemetry{};
 
     ESP_LOGI(TAG,
-             "[%s] sid=%lu heap_int=%u (min=%u) psram=%u stack_hwm=%uB "
-             "up=%lu(fail=%lu) dn=%lu/%lu(drop=%lu,badfmt=%lu) cap_drop=%lu turns=%lu barge=%lu",
+             "[%s] sid=%lu heap_int=%u(min=%u) psram=%u stack_live=%uB stack_dl=%uB "
+             "up=%lu(mute=%lu,fail=%lu) dn_rx=%lu(sub=%lu,sup=%lu,cnd=%lu,badfmt=%lu) "
+             "inbox_pk=%uB(maxf=%uB,ovf=%lu,w=%lu/%lums,drop=%lu) "
+             "dec_pk=%uB(retry=%lu,stall=%lu,loss=%lu,sinkf=%lu) "
+             "cap_drop=%lu turns=%lu barge=%lu",
              phase, static_cast<unsigned long>(session_id),
              static_cast<unsigned>(free_internal), static_cast<unsigned>(min_free_internal),
-             static_cast<unsigned>(free_psram),
-             static_cast<unsigned>(stack_hwm_words * sizeof(StackType_t)),
+             static_cast<unsigned>(free_psram), static_cast<unsigned>(live_hwm_bytes),
+             static_cast<unsigned>(dl_hwm_bytes),
              static_cast<unsigned long>(m.uplink_frames_sent),
+             static_cast<unsigned long>(m.uplink_frames_muted_half_duplex),
              static_cast<unsigned long>(m.uplink_send_failures),
-             static_cast<unsigned long>(m.downlink_chunks_accepted),
              static_cast<unsigned long>(m.downlink_chunks_received),
-             static_cast<unsigned long>(m.downlink_chunks_dropped),
+             static_cast<unsigned long>(pt.frames_split_submitted),
+             static_cast<unsigned long>(m.downlink_chunks_suppressed),
+             static_cast<unsigned long>(pt.cancelled_frames_dropped),
              static_cast<unsigned long>(m.downlink_format_mismatches),
+             static_cast<unsigned>(pt.inbox_peak_bytes),
+             static_cast<unsigned>(pt.inbox_max_frame_bytes),
+             static_cast<unsigned long>(pt.inbox_oversized_rejections),
+             static_cast<unsigned long>(pt.inbox_waits),
+             static_cast<unsigned long>(pt.inbox_wait_ms),
+             static_cast<unsigned long>(pt.inbox_drops),
+             static_cast<unsigned>(pt.decoded_peak_bytes),
+             static_cast<unsigned long>(pt.sink_would_block_retries),
+             static_cast<unsigned long>(pt.stalled_failures),
+             static_cast<unsigned long>(pt.stream_loss_failures),
+             static_cast<unsigned long>(pt.sink_failures),
              static_cast<unsigned long>(cap_drops),
              static_cast<unsigned long>(m.turns_completed),
              static_cast<unsigned long>(m.barge_in_count));
@@ -702,20 +1010,33 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
         std::lock_guard<std::mutex> lock(mutex_);
         metrics_ = SessionMetrics{};
     }
+    {
+        std::lock_guard<std::mutex> lock(tracker_mutex_);
+        cancellation_tracker_.Reset();
+    }
     active_session_id_.store(session_id);
     active_lease_id_.store(0);
     capture_turn_id_.store(1);
-    playback_turn_id_.store(1);
     playback_sequence_.store(0);
-    turn_complete_pending_.store(false);
     capture_enabled_.store(false);
+    downlink_stack_hwm_bytes_.store(0);
 
     auto cleanup = [&]() {
+        // Claude §3.3 deterministic shutdown order:
+        // 1. Signal stop and wake all pipeline waits FIRST so OnData exits immediately
+        //    and EspSsl::Disconnect() never stalls.
+        stop_requested_.store(true);
+        if (auto pipe = activePipeline()) {
+            pipe->RequestStop();
+        }
+
+        // 2. Stop microphone capture.
         if (lease_id != 0) {
             audio.StopExternalCapture(lease_id, session_id, 0);
         }
         capture_enabled_.store(false);
 
+        // 3. Close and destroy WebSocket outside ws_mutex_.
         std::unique_ptr<WebSocket> ws_to_close;
         {
             std::lock_guard<std::mutex> lock(ws_mutex_);
@@ -729,16 +1050,11 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
             ws_to_close.reset();
         }
 
-        if (lease_id != 0) {
-            audio.CancelExternalPlayback(lease_id, session_id, 0);
-            app_->ReleaseExternalAudioRoute(lease_id);
-            lease_id = 0;
-        }
-
+        // 4. PR5-04 / R2-03 / Claude §2.3: Join gemini_downlink BEFORE releasing AudioService
+        //    route or pipeline. If join times out, latch shutdown_faulted_ fail-closed, hold
+        //    route/pipeline intact, refuse future sessions, and alert the user to restart.
+        const bool downlink_exited = lifecycle_gate_.WaitForDownlinkExit(3000);
         grant.WipeSecrets();
-        active_lease_id_.store(0);
-        active_session_id_.store(0);
-        turn_complete_pending_.store(false);
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 
         SessionMetrics final_metrics;
@@ -746,32 +1062,102 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
             std::lock_guard<std::mutex> lock(mutex_);
             final_metrics = metrics_;
         }
+
+        if (!downlink_exited) {
+            ESP_LOGE(TAG,
+                     "gemini_downlink failed to exit within 3000 ms; latching fail-closed fault "
+                     "(holding audio route and pipeline until restart)");
+            emitError("Audio stuck — please restart Qubito");
+            scheduleAlert("Gemini Live", "Audio stuck — please restart Qubito", "warning");
+            logResourceTelemetry("session_end_timeout", session_id, final_metrics);
+            setState(AIServiceState::Error);
+            session_running_.store(false);
+            session_task_handle_ = nullptr;
+            // PR5-R3-01 / Claude §3.6: Publish event bit first, then mark gate exited as final access.
+            publishSessionExit();
+            return;
+        }
+
+        // 5. Safe teardown after downlink exit: cancel-all (turn_id == 0 teardown-only),
+        //    release AudioService route, and release PSRAM buffers.
+        if (lease_id != 0) {
+            audio.CancelExternalPlayback(lease_id, session_id, 0);
+            app_->ReleaseExternalAudioRoute(lease_id);
+            lease_id = 0;
+        }
+
+        active_lease_id_.store(0);
+        active_session_id_.store(0);
         logResourceTelemetry("session_end", session_id, final_metrics);
+
+        std::shared_ptr<GeminiDownlinkPipeline> old_pipe;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            old_pipe = std::move(pipeline_);
+        }
+        if (old_pipe) {
+            old_pipe->ReleaseSessionPool();
+            old_pipe.reset();
+        }
 
         scheduleDeviceState(kDeviceStateIdle);
         setState(WifiManager::GetInstance().IsConnected() ? AIServiceState::Connected
                                                           : AIServiceState::Disconnected);
         session_running_.store(false);
         session_task_handle_ = nullptr;
-        xEventGroupSetBits(session_events_, kEventTaskExited);
+        // PR5-R3-01 / Claude §3.6: Publish event bit first, then mark gate exited as final access.
+        publishSessionExit();
     };
 
     setState(AIServiceState::Connecting);
     scheduleDeviceState(kDeviceStateConnecting);
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
-    // 1. Wait briefly for SNTP clock sync before TLS handshake (T27).
-    waitForSntpTimeSync(kSntpWaitMaxMs);
+    // 1. F6: Wait for SNTP clock sync with 1 retry; fail cleanly if clock is still invalid.
+    bool clock_ready = waitForSntpTimeSync(kSntpWaitMaxMs);
+    if (!clock_ready && !stop_requested_.load()) {
+        ESP_LOGW(TAG, "SNTP clock not synced on first wait; retrying once...");
+        clock_ready = waitForSntpTimeSync(kSntpWaitMaxMs);
+    }
+    if (!clock_ready) {
+        ESP_LOGE(TAG, "SNTP clock still unsynchronized (%lld); aborting before TLS",
+                 static_cast<long long>(std::time(nullptr)));
+        emitError("Clock not synced (SNTP)");
+        scheduleAlert("Gemini Live", "Clock not synced (SNTP)", "warning");
+        cleanup();
+        return;
+    }
     if (stop_requested_.load()) {
         cleanup();
         return;
     }
 
-    // 2. Mint short-lived, constrained ephemeral token from services/token-issuer.
+    // 2. PR5-01 / R2-02 / C3-03: Upfront PSRAM admission headroom check (1,536 KiB) + probe.
+    auto new_pipe = std::make_shared<GeminiDownlinkPipeline>(
+        PipelineConfig{}, EspNowMs, EspSleepMs, PsramAlloc, PsramFree, PsramFreeBytes);
+    if (!new_pipe->InitializeSessionPool()) {
+        const std::string oom_reason = new_pipe->HasStreamFailure()
+                                           ? new_pipe->StreamFailureReason()
+                                           : "Low PSRAM for audio buffers";
+        ESP_LOGE(TAG, "PSRAM admission check failed: %s (free_psram=%u)", oom_reason.c_str(),
+                 static_cast<unsigned>(PsramFreeBytes()));
+        emitError(oom_reason);
+        scheduleAlert("Gemini Live", "Low PSRAM for audio", "warning");
+        cleanup();
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pipeline_ = new_pipe;
+    }
+
+    // 3. Mint short-lived, constrained ephemeral token from services/token-issuer.
     std::string mint_error;
     if (!mintEphemeralToken(grant, mint_error)) {
-        emitError(mint_error);
-        scheduleAlert("Gemini Live", mint_error, "warning");
+        if (!stop_requested_.load()) {
+            emitError(mint_error);
+            scheduleAlert("Gemini Live", mint_error, "warning");
+        }
         cleanup();
         return;
     }
@@ -780,7 +1166,7 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
         return;
     }
 
-    // 3. Acquire exclusive AudioService PCM route with CoreS3 AEC capture tap.
+    // 4. Acquire exclusive AudioService PCM route with CoreS3 AEC capture tap.
     if (!app_->AcquireExternalAudioRoute(session_id, lease_id,
                                          ExternalCaptureMode::kAfeProcessed16k)) {
         ESP_LOGE(TAG, "Failed to acquire exclusive AudioService external route");
@@ -794,14 +1180,44 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
     const ExternalAudioFormat fmt = audio.GetExternalAudioFormat();
     native_playback_rate_hz_.store(fmt.native_playback_sample_rate_hz);
     ESP_LOGI(TAG,
-             "AudioService route acquired (lease=%lu, cap=%luHz/%ums/aec=%d, out_native=%luHz)",
+             "AudioService route acquired (lease=%lu, cap=%luHz/%ums/aec=%d, out_native=%luHz, half_duplex=%d)",
              static_cast<unsigned long>(lease_id),
              static_cast<unsigned long>(fmt.capture_sample_rate_hz),
              static_cast<unsigned>(fmt.capture_frame_duration_ms),
              fmt.capture_aec_active ? 1 : 0,
-             static_cast<unsigned long>(fmt.native_playback_sample_rate_hz));
+             static_cast<unsigned long>(fmt.native_playback_sample_rate_hz),
+             half_duplex_mic_mute_.load() ? 1 : 0);
 
-    // 4. Open direct WSS/TLS connection to Gemini Live BidiGenerateContentConstrained.
+    // 5. Start dedicated gemini_downlink consumer task (Core 0, 8 KiB provisional stack).
+    xEventGroupClearBits(session_events_, kEventDownlinkExited);
+    lifecycle_gate_.MarkDownlinkStarted();
+    struct DownlinkArgs {
+        GeminiLiveProvider* self;
+        std::uint32_t session_id;
+    };
+    auto* dl_args = new DownlinkArgs{this, session_id};
+    BaseType_t dl_created = xTaskCreatePinnedToCore(
+        [](void* raw) {
+            auto* a = static_cast<DownlinkArgs*>(raw);
+            GeminiLiveProvider* self = a->self;
+            const std::uint32_t sid = a->session_id;
+            delete a;
+            self->runDownlinkTask(sid);
+            vTaskDelete(nullptr);
+        },
+        "gemini_downlink", kDownlinkTaskStackBytes, dl_args, kDownlinkTaskPriority,
+        &downlink_task_handle_, kNetworkTaskCore);
+    if (dl_created != pdPASS) {
+        delete dl_args;
+        publishDownlinkExit();
+        ESP_LOGE(TAG, "Failed to create gemini_downlink task");
+        emitError("Low memory starting downlink");
+        scheduleAlert("Gemini Live", "Low memory starting audio", "warning");
+        cleanup();
+        return;
+    }
+
+    // 6. Open direct WSS/TLS connection to pinned Gemini Live endpoint (F4 / R2-02).
     auto* network = board.GetNetwork();
     auto ws = network != nullptr ? network->CreateWebSocket(1) : nullptr;
     if (!ws) {
@@ -812,17 +1228,26 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
         return;
     }
 
-    ws->SetReceiveBufferSize(kWsReceiveBufferBytes);
     {
-        std::string auth_value = grant.auth_header_prefix + grant.token;
-        ws->SetHeader(grant.auth_header_name.c_str(), auth_value.c_str());
+        std::string auth_value = std::string(kPinnedGeminiAuthHeaderPrefix) + grant.token;
+        ws->SetHeader(kPinnedGeminiAuthHeaderName, auth_value.c_str());
         for (char& ch : auth_value) {
             ch = '\0';
         }
     }
 
-    ws->OnData([this](const char* data, std::size_t len, bool binary) {
-        handleIncomingWsData(data, len, binary);
+    // F3 / R2-01 / R4-02: OnData runs inside ssl_receive (4 KB stack).
+    // Performs ONLY bounded inbox copy; zero JSON/base64 decoding or AudioService calls.
+    ws->OnData([this, pipe = new_pipe](const char* data, std::size_t len, bool binary) {
+        (void)binary;  // Gemini Live may send UTF-8 JSON in text or binary frames.
+        if (stop_requested_.load() || !pipe) {
+            return;
+        }
+        const auto res = pipe->PushRawFrame(data, len);
+        if (res == InboxPushResult::kOverflowStreamLost || res == InboxPushResult::kOversized ||
+            res == InboxPushResult::kAllocFailed) {
+            xEventGroupSetBits(session_events_, kEventStreamFailure);
+        }
     });
     ws->OnError([this](const NetworkError& err) {
         ESP_LOGE(TAG, "Gemini WebSocket error: %s", err.ToString().c_str());
@@ -832,9 +1257,8 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
         xEventGroupSetBits(session_events_, kEventWsDisconnected);
     });
 
-    ESP_LOGI(TAG, "Connecting WSS to %s", RedactUrlForLog(grant.ws_url).c_str());
-    auto connected = ws->Connect(grant.ws_url.c_str());
-    // Ephemeral token is no longer needed in our grant struct after handshake.
+    ESP_LOGI(TAG, "Connecting WSS to %s", RedactUrlForLog(kPinnedGeminiLiveWsUrl).c_str());
+    auto connected = ws->Connect(kPinnedGeminiLiveWsUrl);
     grant.WipeSecrets();
     if (!connected) {
         ESP_LOGE(TAG, "Gemini WebSocket Connect() failed: %s",
@@ -845,12 +1269,22 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
         return;
     }
 
+    // C3-03 / R4-04: Log internal heap right after TLS handshake.
+    {
+        SessionMetrics tls_metrics;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            tls_metrics = metrics_;
+        }
+        logResourceTelemetry("post_tls", session_id, tls_metrics);
+    }
+
     {
         std::lock_guard<std::mutex> lock(ws_mutex_);
         websocket_ = std::move(ws);
     }
 
-    // 5. Send setup message and wait for setupComplete.
+    // 7. Send setup message and wait for setupComplete.
     {
         const std::string setup_json = BuildGeminiSetupJson(grant.model);
         std::lock_guard<std::mutex> lock(ws_mutex_);
@@ -864,18 +1298,30 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
 
     const EventBits_t setup_bits = xEventGroupWaitBits(
         session_events_,
-        kEventSetupComplete | kEventWsDisconnected | kEventStopRequested,
+        kEventSetupComplete | kEventWsDisconnected | kEventStopRequested | kEventStreamFailure |
+            kEventDownlinkExited,
         pdFALSE, pdFALSE, pdMS_TO_TICKS(kSetupWaitTimeoutMs));
     if ((setup_bits & kEventSetupComplete) == 0) {
-        ESP_LOGE(TAG, "Timed out or disconnected waiting for Gemini setupComplete (bits=0x%lx)",
+        ESP_LOGE(TAG, "Timed out or failed waiting for Gemini setupComplete (bits=0x%lx)",
                  static_cast<unsigned long>(setup_bits));
-        emitError("Gemini setup timeout");
-        scheduleAlert("Gemini Live", "Setup timed out", "warning");
+        if (setup_bits & kEventStreamFailure) {
+            auto pipe = activePipeline();
+            const std::string reason =
+                pipe ? pipe->StreamFailureReason() : "Audio stream lost";
+            emitError(reason);
+            scheduleAlert("Gemini Live", reason, "warning");
+        } else if ((setup_bits & kEventDownlinkExited) && !stop_requested_.load()) {
+            emitError("Audio playback task stopped");
+            scheduleAlert("Gemini Live", "Audio playback task stopped", "warning");
+        } else if (!stop_requested_.load()) {
+            emitError("Gemini setup timeout");
+            scheduleAlert("Gemini Live", "Setup timed out", "warning");
+        }
         cleanup();
         return;
     }
 
-    // 6. Start microphone AEC capture turn and enter Listening state.
+    // 8. Start microphone AEC capture turn and enter Listening state.
     if (!audio.StartExternalCapture(lease_id, session_id, capture_turn_id_.load())) {
         ESP_LOGE(TAG, "Failed to start external microphone capture");
         emitError("Microphone capture failed");
@@ -888,12 +1334,14 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
 
     {
         SessionMetrics start_metrics;
-        std::lock_guard<std::mutex> lock(mutex_);
-        start_metrics = metrics_;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            start_metrics = metrics_;
+        }
         logResourceTelemetry("session_start", session_id, start_metrics);
     }
 
-    // 7. Main bidirectional voice streaming loop.
+    // 9. R2-01: Independent microphone uplink loop (NEVER waits on playback congestion).
     std::string uplink_json;
     uplink_json.reserve(4096);
     ExternalAudioFrame frame;
@@ -901,8 +1349,21 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
 
     while (!stop_requested_.load()) {
         const EventBits_t bits = xEventGroupGetBits(session_events_);
-        if (bits & (kEventWsDisconnected | kEventStopRequested | kEventGoAway)) {
-            if (bits & kEventGoAway) {
+        if (bits & (kEventWsDisconnected | kEventStopRequested | kEventGoAway |
+                    kEventStreamFailure | kEventDownlinkExited)) {
+            if (bits & kEventStreamFailure) {
+                auto pipe = activePipeline();
+                const std::string reason =
+                    pipe ? pipe->StreamFailureReason() : "Audio stream lost";
+                ESP_LOGE(TAG, "Ending session on stream/sink failure: %s", reason.c_str());
+                emitError(reason);
+                scheduleAlert("Gemini Live", reason, "warning");
+            } else if ((bits & kEventDownlinkExited) && !stop_requested_.load()) {
+                // PR5-03 / C-PR5-01: Downlink worker exited unexpectedly without stop.
+                ESP_LOGE(TAG, "Ending session: gemini_downlink task exited unexpectedly");
+                emitError("Audio playback task stopped");
+                scheduleAlert("Gemini Live", "Audio playback task stopped", "warning");
+            } else if (bits & kEventGoAway) {
                 ESP_LOGI(TAG, "Closing session cleanly on Gemini goAway");
             }
             break;
@@ -911,34 +1372,30 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
         if (capture_enabled_.load() &&
             audio.PopExternalCapturedPcm(lease_id, session_id, frame, kCapturePopTimeoutMs)) {
             if (!frame.pcm.empty()) {
-                BuildGeminiRealtimeAudioJson(frame.pcm.data(), frame.pcm.size(),
-                                             frame.sample_rate_hz, uplink_json);
-                bool sent = false;
-                {
-                    std::lock_guard<std::mutex> lock(ws_mutex_);
-                    if (websocket_ && websocket_->IsConnected()) {
-                        sent = websocket_->Send(uplink_json);
-                    }
-                }
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (sent) {
-                    ++metrics_.uplink_frames_sent;
+                // F7: Optional half-duplex diagnostic mute during Speaking.
+                if (half_duplex_mic_mute_.load() && state_.load() == AIServiceState::Speaking) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    ++metrics_.uplink_frames_muted_half_duplex;
                 } else {
-                    ++metrics_.uplink_send_failures;
+                    BuildGeminiRealtimeAudioJson(frame.pcm.data(), frame.pcm.size(),
+                                                 frame.sample_rate_hz, uplink_json);
+                    bool sent = false;
+                    {
+                        std::lock_guard<std::mutex> lock(ws_mutex_);
+                        if (websocket_ && websocket_->IsConnected()) {
+                            sent = websocket_->Send(uplink_json);
+                        }
+                    }
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (sent) {
+                        ++metrics_.uplink_frames_sent;
+                    } else {
+                        ++metrics_.uplink_send_failures;
+                    }
                 }
             }
         } else if (!capture_enabled_.load()) {
             vTaskDelay(pdMS_TO_TICKS(20));
-        }
-
-        // Transition Speaking -> Listening cleanly once AudioService finishes draining playback.
-        if (turn_complete_pending_.load() && audio.IsPlaybackIdle()) {
-            turn_complete_pending_.store(false);
-            playback_turn_id_.fetch_add(1);
-            if (state_.load() == AIServiceState::Speaking) {
-                scheduleDeviceState(kDeviceStateListening);
-                setState(AIServiceState::Listening);
-            }
         }
 
         const std::int64_t now_us = esp_timer_get_time();
@@ -956,15 +1413,18 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
     cleanup();
 }
 
-void GeminiLiveProvider::requestSessionStop(bool wait_for_exit) {
+bool GeminiLiveProvider::requestSessionStop(bool wait_for_exit, std::uint32_t timeout_ms) {
     stop_requested_.store(true);
+    if (auto pipe = activePipeline()) {
+        pipe->RequestStop();
+    }
     if (session_events_ != nullptr) {
         xEventGroupSetBits(session_events_, kEventStopRequested);
-        if (wait_for_exit) {
-            xEventGroupWaitBits(session_events_, kEventTaskExited, pdFALSE, pdTRUE,
-                                pdMS_TO_TICKS(3000));
-        }
     }
+    if (!wait_for_exit) {
+        return !lifecycle_gate_.IsAnyTaskActive();
+    }
+    return lifecycle_gate_.WaitForAllExited(timeout_ms);
 }
 
 }  // namespace qubito::ai
