@@ -38,6 +38,9 @@ namespace qubito::ai {
 class GeminiLiveProvider final : public AIService {
 public:
     GeminiLiveProvider();
+    // Destructor fails closed (PR5-04 / R2-03): waits until both session and downlink tasks
+    // definitively exit before destroying session_events_ or member state. Must not be
+    // destroyed while tasks are unjoinably blocked.
     ~GeminiLiveProvider() override;
 
     AIServiceResult initialize(const AIServiceConfig& config, EventCallback callback) override;
@@ -88,7 +91,7 @@ private:
                                const GeminiDownlinkPipeline::SinkSubmitFn& drain_sink);
     void logResourceTelemetry(const char* phase, std::uint32_t session_id,
                               const SessionMetrics& metrics);
-    void requestSessionStop(bool wait_for_exit);
+    bool requestSessionStop(bool wait_for_exit, std::uint32_t timeout_ms = 3500);
 
     std::shared_ptr<GeminiDownlinkPipeline> activePipeline() const;
 
@@ -103,6 +106,7 @@ private:
     std::unique_ptr<WebSocket> websocket_;
     std::shared_ptr<GeminiDownlinkPipeline> pipeline_;
     GeminiTurnCancellationTracker cancellation_tracker_;
+    SessionLifecycleGate lifecycle_gate_;
 
     AIServiceConfig config_;
     DeviceIssuerCredentials credentials_;
@@ -121,7 +125,6 @@ private:
     std::atomic<std::uint32_t> active_session_id_{0};
     std::atomic<std::uint32_t> active_lease_id_{0};
     std::atomic<std::uint32_t> capture_turn_id_{1};
-    std::atomic<std::uint32_t> playback_turn_id_{1};
     std::atomic<std::uint32_t> playback_sequence_{0};
     std::atomic<std::uint32_t> native_playback_rate_hz_{24000};
     std::atomic<std::uint32_t> downlink_stack_hwm_bytes_{0};

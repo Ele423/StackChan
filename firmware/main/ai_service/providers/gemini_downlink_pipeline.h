@@ -14,18 +14,23 @@
 
 namespace qubito::ai {
 
-// Itemized provider-owned memory budget (R4-04):
-//   Raw WS inbox:          524,288 B (512 KiB, max 16 frames, max 64 KiB/frame)
-//   Decoded 24 kHz PCM16:  576,000 B (12 s = 200 x 60 ms frames x 2,880 B)
-//   Provider-owned total: 1,100,288 B (~1.05 MiB in PSRAM)
-//   Existing AudioService:  46,080 B (16 x 60 ms frames = 0.96 s)
+// Itemized provider-owned memory budget (R4-04 / PR5-01 / R2-02):
+//   Raw WS inbox:          524,288 B (512 KiB, max 16 frames, max 64 KiB/frame, explicit MALLOC_CAP_SPIRAM)
+//   Decoded 24 kHz PCM16:  576,000 B (12 s = 200 x 60 ms frames x 2,880 B, explicit MALLOC_CAP_SPIRAM)
+//   Provider-owned total: 1,100,288 B (~1.05 MiB explicitly in PSRAM)
+//   Transient handoff:       2,880 B (1 x 60 ms std::vector<int16_t> passed to AudioService;
+//                                     placed in PSRAM via CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512)
+//   Existing AudioService:  46,080 B (16 x 60 ms frames = 0.96 s; PSRAM via sdkconfig threshold)
 //   Combined audio path:  1,146,368 B (~1.09 MiB)
-// WebSocket/TLS allocations are outside this provider-owned budget and tracked
-// via CoreS3 live internal-heap & PSRAM telemetry.
+//   Admission headroom:   1,572,864 B (1,536 KiB free PSRAM required at session start; headroom
+//                                     check only, NOT a static reservation)
+// Internal-heap overhead (std::deque control blocks <= 512 B, transient JSON/base64 decode strings,
+// and WebSocket/TLS buffers) is outside PSRAM and tracked via CoreS3 live heap_int/min telemetry.
 constexpr std::size_t kMaxWsFrameBytes = 64 * 1024;
 constexpr std::size_t kMaxInboxFrames = 16;
 constexpr std::size_t kMaxInboxBytes = 512 * 1024;
 constexpr std::size_t kDecodedBufferMaxBytes = 576000;
+constexpr std::size_t kMinSessionPsramHeadroomBytes = 1536 * 1024;
 constexpr std::uint32_t kTargetPlaybackChunkMs = 60;
 constexpr std::uint32_t kInboxWaitBudgetMs = 500;
 constexpr std::uint32_t kInboxWaitSliceMs = 10;
@@ -59,14 +64,17 @@ struct TerminalDecision {
     std::uint32_t generation_id = 0;
 };
 
-// Generation-aware cancellation state machine (R2-03 / Claude §3.1 / R3-01 / C3-05 / R4-01).
+// Generation-aware cancellation state machine (R2-03 / Claude §3.1 / R3-01 / C3-05 / R4-01 / PR5-05).
 // Pure C++17 (host-testable) tracker that:
-//   - Opens voice generations on first serverContent.modelTurn (never on inputTranscription).
+//   - Opens voice generations on first serverContent.modelTurn (even without audio chunks; never on
+//     inputTranscription).
 //   - Allows explicit client-allocated generations before sending text turns (BeginClientGeneration).
 //   - Arms suppression on local abort ONLY while a generation is currently open, preventing
 //     a late user tap (after generationComplete/turnComplete) from swallowing the next reply.
 //   - Rejects stale terminal events belonging to older generation IDs.
 //   - Recovers via a bounded 5 s timeout if a terminal event is never received (C3-05).
+//   - Shares the same session-scoped monotonic generation namespace (1, 2, 3, ...) as AudioService's
+//     external turn_id (reset to 0 when ReleaseExternalAudioRoute runs).
 class GeminiTurnCancellationTracker {
 public:
     explicit GeminiTurnCancellationTracker(
@@ -77,7 +85,7 @@ public:
     // Allocates a monotonic generation ID before sending an explicit client turn (R4-01).
     std::uint32_t BeginClientGeneration();
 
-    // Called on incoming serverContent.modelTurn (R4-01 / Claude R4).
+    // Called on incoming serverContent.modelTurn (R4-01 / Claude R4 / PR5-05).
     // Returns true if audio for this modelTurn should be accepted; false if suppressed.
     bool OnServerModelTurn(std::uint64_t now_ms, std::uint32_t& out_generation_id);
 
@@ -104,8 +112,41 @@ private:
     std::uint64_t suppress_started_ms_ = 0;
 };
 
+// Fail-closed task lifecycle gate (PR5-04 / R2-03 / Claude §2.3).
+// Tracks session + downlink task liveness and latches shutdown_faulted_ if a join times out,
+// refusing restarts and preventing premature destruction while any task may still access state.
+class SessionLifecycleGate {
+public:
+    bool TryBeginSession();
+    void MarkDownlinkStarted();
+    void MarkDownlinkExited();
+    void MarkSessionExited();
+
+    // Waits up to timeout_ms for downlink task exit. On timeout, latches shutdown_faulted_.
+    bool WaitForDownlinkExit(std::uint32_t timeout_ms);
+
+    // Waits up to timeout_ms for both session and downlink tasks to exit.
+    bool WaitForAllExited(std::uint32_t timeout_ms);
+
+    // Fail-closed destructor wait: blocks until both tasks have definitively exited.
+    void WaitUntilAllExited(std::uint32_t poll_slice_ms = 50);
+
+    bool IsShutdownFaulted() const;
+    bool IsAnyTaskActive() const;
+    bool CanStartNewSession() const;
+
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    bool session_active_ = false;
+    bool downlink_active_ = false;
+    bool shutdown_faulted_ = false;
+};
+
 // Splits a PCM16 mono chunk into sub-frames of at most max_chunk_ms (default 60 ms,
-// always <= AudioService's 120 ms hard cap).
+// always <= AudioService's 120 ms hard cap). Helper retained for unit testing;
+// GeminiDownlinkPipeline::PushDecodedFramesWait slices one frame at a time without
+// allocating a temporary vector-of-vectors (R2-02).
 std::vector<std::vector<std::int16_t>> SplitPcm16Frames(
     const std::vector<std::int16_t>& pcm, std::uint32_t sample_rate_hz,
     std::uint32_t max_chunk_ms = kTargetPlaybackChunkMs);
@@ -123,40 +164,7 @@ enum class SinkWriteResult : std::uint8_t {
     kWouldBlock = 1,
     kClosed = 2,
     kError = 3,
-};
-
-struct DecodedPcmFrame {
-    std::uint32_t generation_id = 0;
-    std::uint32_t sample_rate_hz = 24000;
-    std::vector<std::int16_t> pcm;
-};
-
-struct PipelineTelemetry {
-    std::uint32_t inbox_frames_received = 0;
-    std::uint32_t inbox_waits = 0;
-    std::uint32_t inbox_wait_ms = 0;
-    std::uint32_t inbox_drops = 0;
-    std::size_t inbox_peak_bytes = 0;
-    std::size_t decoded_peak_bytes = 0;
-    std::uint32_t frames_split_submitted = 0;
-    std::uint32_t sink_would_block_retries = 0;
-    std::uint32_t stalled_failures = 0;
-    std::uint32_t alloc_failures = 0;
-    std::uint32_t stream_loss_failures = 0;
-};
-
-struct PipelineConfig {
-    std::size_t max_ws_frame_bytes = kMaxWsFrameBytes;
-    std::size_t max_inbox_frames = kMaxInboxFrames;
-    std::size_t max_inbox_bytes = kMaxInboxBytes;
-    std::size_t max_decoded_bytes = kDecodedBufferMaxBytes;
-    std::uint32_t target_chunk_ms = kTargetPlaybackChunkMs;
-    std::uint32_t inbox_wait_budget_ms = kInboxWaitBudgetMs;
-    std::uint32_t inbox_wait_slice_ms = kInboxWaitSliceMs;
-    std::uint32_t decoded_wait_slice_ms = kDecodedWaitSliceMs;
-    std::uint32_t sink_retry_slice_ms = kSinkRetrySliceMs;
-    std::uint32_t playback_stall_timeout_ms = kPlaybackStallTimeoutMs;
-    std::uint64_t suppress_timeout_ms = kCancellationSuppressTimeoutMs;
+    kDroppedCancelled = 4,
 };
 
 // Custom byte buffer backed by an injectable allocator (PSRAM on ESP32-S3, malloc on host).
@@ -186,6 +194,74 @@ private:
     FreeFn free_fn_;
 };
 
+// Custom PCM16 buffer backed by an injectable allocator (PSRAM on ESP32-S3, malloc on host)
+// so decoded playback queues have explicit PSRAM placement and deterministic OOM handling (PR5-01).
+class ManagedPcmBuffer {
+public:
+    using FreeFn = ManagedByteBuffer::FreeFn;
+
+    ManagedPcmBuffer() = default;
+    ManagedPcmBuffer(std::int16_t* ptr, std::size_t sample_count, FreeFn free_fn);
+    ~ManagedPcmBuffer();
+
+    ManagedPcmBuffer(const ManagedPcmBuffer&) = delete;
+    ManagedPcmBuffer& operator=(const ManagedPcmBuffer&) = delete;
+    ManagedPcmBuffer(ManagedPcmBuffer&& other) noexcept;
+    ManagedPcmBuffer& operator=(ManagedPcmBuffer&& other) noexcept;
+
+    const std::int16_t* data() const { return ptr_; }
+    std::int16_t* data() { return ptr_; }
+    std::size_t sample_count() const { return sample_count_; }
+    std::size_t byte_size() const { return sample_count_ * sizeof(std::int16_t); }
+    bool empty() const { return ptr_ == nullptr || sample_count_ == 0; }
+
+private:
+    void Reset();
+
+    std::int16_t* ptr_ = nullptr;
+    std::size_t sample_count_ = 0;
+    FreeFn free_fn_;
+};
+
+struct DecodedPcmFrame {
+    std::uint32_t generation_id = 0;
+    std::uint32_t sample_rate_hz = 24000;
+    ManagedPcmBuffer pcm;
+};
+
+struct PipelineTelemetry {
+    std::uint32_t inbox_frames_received = 0;
+    std::uint32_t inbox_waits = 0;
+    std::uint32_t inbox_wait_ms = 0;
+    std::uint32_t inbox_drops = 0;
+    std::uint32_t inbox_oversized_rejections = 0;
+    std::size_t inbox_peak_bytes = 0;
+    std::size_t inbox_max_frame_bytes = 0;
+    std::size_t decoded_peak_bytes = 0;
+    std::uint32_t frames_split_submitted = 0;
+    std::uint32_t cancelled_frames_dropped = 0;
+    std::uint32_t sink_would_block_retries = 0;
+    std::uint32_t stalled_failures = 0;
+    std::uint32_t alloc_failures = 0;
+    std::uint32_t stream_loss_failures = 0;
+    std::uint32_t sink_failures = 0;
+};
+
+struct PipelineConfig {
+    std::size_t max_ws_frame_bytes = kMaxWsFrameBytes;
+    std::size_t max_inbox_frames = kMaxInboxFrames;
+    std::size_t max_inbox_bytes = kMaxInboxBytes;
+    std::size_t max_decoded_bytes = kDecodedBufferMaxBytes;
+    std::size_t min_psram_headroom_bytes = kMinSessionPsramHeadroomBytes;
+    std::uint32_t target_chunk_ms = kTargetPlaybackChunkMs;
+    std::uint32_t inbox_wait_budget_ms = kInboxWaitBudgetMs;
+    std::uint32_t inbox_wait_slice_ms = kInboxWaitSliceMs;
+    std::uint32_t decoded_wait_slice_ms = kDecodedWaitSliceMs;
+    std::uint32_t sink_retry_slice_ms = kSinkRetrySliceMs;
+    std::uint32_t playback_stall_timeout_ms = kPlaybackStallTimeoutMs;
+    std::uint64_t suppress_timeout_ms = kCancellationSuppressTimeoutMs;
+};
+
 // Bounded PSRAM-backed downlink queue + backpressure coordinator (F3 / R2-01 / C3-01 / C3-02 / R4-02).
 // Separates OnData (4 KB stack) from JSON/base64 decoding and AudioService submission.
 class GeminiDownlinkPipeline {
@@ -194,50 +270,60 @@ public:
     using SleepMsFn = std::function<void(std::uint32_t)>;
     using AllocFn = ManagedByteBuffer::AllocFn;
     using FreeFn = ManagedByteBuffer::FreeFn;
+    using FreePoolBytesFn = std::function<std::size_t()>;
     using SinkSubmitFn = std::function<SinkWriteResult(DecodedPcmFrame& frame)>;
 
     explicit GeminiDownlinkPipeline(PipelineConfig config = {},
                                     ClockMsFn clock_ms = nullptr,
                                     SleepMsFn sleep_ms = nullptr,
                                     AllocFn alloc_fn = nullptr,
-                                    FreeFn free_fn = nullptr);
+                                    FreeFn free_fn = nullptr,
+                                    FreePoolBytesFn free_pool_bytes_fn = nullptr);
     ~GeminiDownlinkPipeline();
 
-    // Reserves session-level backing pools (verifies PSRAM availability upfront).
-    // Fails cleanly with false if allocation fails (R3-02 / C3-03).
+    // Upfront PSRAM admission headroom check + single-frame probe (PR5-01 / R2-02 / C3-03).
+    // This is an admission check (not a static reservation); fails cleanly if headroom or
+    // probe allocation fails.
     bool InitializeSessionPool();
     void ReleaseSessionPool();
 
     // Signals stop so all bounded waits (OnData inbox wait, decoded buffer wait, sink retry)
     // exit immediately without deadlocking EspSsl::Disconnect() (Claude §3.3).
     void RequestStop();
-    bool IsStopRequested() const { return stop_requested_.load(); }
+    bool IsStopRequested() const { return stop_requested_.load(std::memory_order_acquire); }
 
     // Called inside WebSocket::OnData (4 KB stack). Zero JSON parsing or base64 decoding.
+    // Records inbox_max_frame_bytes BEFORE oversize rejection (R2-05).
     // On 500 ms wait expiration, marks stream_integrity_failed ("Audio stream lost") per R4-02.
     InboxPushResult PushRawFrame(const char* data, std::size_t len);
 
     // Pops next raw frame for the downlink worker task; returns false if empty/stopped.
     bool PopRawFrame(ManagedByteBuffer& out_frame, std::uint32_t wait_ms);
 
-    // Pushes decoded 60 ms PCM frames into the bounded 12 s PSRAM playback buffer.
+    // Streams 60 ms PSRAM-backed ManagedPcmBuffer frames one at a time into the bounded 12 s
+    // playback buffer without allocating a temporary vector-of-vectors (PR5-01 / R2-02).
     // Per C3-02: waits in short slices when full (never drops) so backpressure propagates
-    // to raw inbox -> OnData -> TCP flow control. When called from a single consumer thread
-    // that also drains the sink, pass drain_sink so full-buffer waits keep feeding AudioService
-    // and enforcing the 2 s stalled-speaker watchdog instead of self-deadlocking.
-    // Returns false if stopped, failed, or generation cancelled.
+    // to raw inbox -> OnData -> TCP flow control.
+    // Returns false if stopped, failed (including OOM), or generation cancelled.
     bool PushDecodedFramesWait(std::uint32_t generation_id, std::uint32_t sample_rate_hz,
                                const std::vector<std::int16_t>& pcm,
                                const SinkSubmitFn& drain_sink = nullptr);
 
     // Drains queued decoded frames into AudioService sink, retrying kWouldBlock every 15 ms.
-    // Enforces C3-02/R3-02 2 s stalled-speaker consumer watchdog.
-    // Returns false if stopped or stalled failure occurred.
+    // Enforces C3-02/R3-02 2 s stalled-speaker watchdog, PR5-03/R2-04 explicit sink failure
+    // propagation, and Claude §2.1 quiet drop for kDroppedCancelled.
+    // Returns false if stopped or a stream/sink/stall failure occurred.
     bool DrainDecodedToSink(const SinkSubmitFn& submit_fn, bool drain_all);
 
-    // Flushes decoded chunks belonging to cancelled_generation_id (or <= if inclusive).
+    // Flushes decoded chunks belonging to cancelled_generation_id (<= inclusive) and raises floor.
     void FlushGeneration(std::uint32_t cancelled_generation_id);
     void FlushAllAudio();
+
+    // PR5-02 / Claude §2.1: Checks if generation_id is at or below the cancelled generation floor.
+    bool IsGenerationCancelled(std::uint32_t generation_id) const {
+        return generation_id != 0 &&
+               generation_id <= cancelled_generation_floor_.load(std::memory_order_acquire);
+    }
 
     // Marks turnComplete received for the currently active playback generation.
     void SetTurnCompletePending(bool pending);
@@ -256,13 +342,15 @@ public:
     PipelineTelemetry Telemetry() const;
 
 private:
-    void MarkStreamFailureLocked(const std::string& reason, bool is_stall, bool is_stream_loss);
+    void MarkStreamFailureLocked(const std::string& reason, bool is_stall, bool is_stream_loss,
+                                 bool is_sink_failure = false);
 
     PipelineConfig config_;
     ClockMsFn clock_ms_;
     SleepMsFn sleep_ms_;
     AllocFn alloc_fn_;
     FreeFn free_fn_;
+    FreePoolBytesFn free_pool_bytes_fn_;
 
     mutable std::mutex mutex_;
     std::condition_variable inbox_not_empty_cv_;
@@ -275,9 +363,6 @@ private:
     bool turn_complete_pending_ = false;
     bool stream_failed_ = false;
     std::string stream_failure_reason_;
-
-    // Session reservation probe verifying PSRAM budget before starting session.
-    void* session_pool_probe_ = nullptr;
 
     std::deque<ManagedByteBuffer> raw_inbox_;
     std::size_t raw_inbox_bytes_ = 0;

@@ -148,7 +148,7 @@ int main() {
         int accepted = 0;
         pipe.DrainDecodedToSink(
             [&](DecodedPcmFrame& f) {
-                accepted += static_cast<int>(f.pcm.size());
+                accepted += static_cast<int>(f.pcm.sample_count());
                 return SinkWriteResult::kAccepted;
             },
             true);
@@ -212,7 +212,7 @@ int main() {
         while (!producer_done.load() || !pipe.IsDecodedBufferEmpty()) {
             pipe.DrainDecodedToSink(
                 [&](DecodedPcmFrame& f) {
-                    total_samples += static_cast<int>(f.pcm.size());
+                    total_samples += static_cast<int>(f.pcm.sample_count());
                     return SinkWriteResult::kAccepted;
                 },
                 false);
@@ -395,6 +395,431 @@ int main() {
         check(!stalled_push && pipe.HasStreamFailure() &&
                   pipe.StreamFailureReason().find("stalled") != std::string::npos,
               "Single-thread PushDecodedFramesWait enforces stalled-speaker watchdog cleanly");
+    }
+
+    // ------------------------------------------------------------------------
+    // 10. PR5-03 / C-PR5-01 / R2-04: Sink kClosed (unexpected vs stop) & kError
+    // ------------------------------------------------------------------------
+    {
+        // 10a. Unexpected kClosed -> single explicit failure + flush
+        GeminiDownlinkPipeline pipe;
+        pipe.InitializeSessionPool();
+        std::vector<std::int16_t> pcm(2 * 1440, 9);
+        pipe.PushDecodedFramesWait(1, 24000, pcm);
+        const bool ok = pipe.DrainDecodedToSink(
+            [](DecodedPcmFrame&) { return SinkWriteResult::kClosed; }, true);
+        check(!ok && pipe.HasStreamFailure() &&
+                  pipe.StreamFailureReason() == "Audio playback route closed" &&
+                  pipe.Telemetry().sink_failures == 1 && pipe.IsDecodedBufferEmpty(),
+              "PR5-03/R2-04: Unexpected kClosed triggers single explicit failure and flushes");
+
+        // 10b. Expected kClosed after RequestStop() -> quiet exit, NO stream failure
+        GeminiDownlinkPipeline stop_pipe;
+        stop_pipe.InitializeSessionPool();
+        stop_pipe.PushDecodedFramesWait(1, 24000, pcm);
+        const bool ok_stop = stop_pipe.DrainDecodedToSink(
+            [&](DecodedPcmFrame&) {
+                stop_pipe.RequestStop();
+                return SinkWriteResult::kClosed;
+            },
+            true);
+        check(!ok_stop && !stop_pipe.HasStreamFailure() &&
+                  stop_pipe.Telemetry().sink_failures == 0,
+              "PR5-03/R2-04: Expected kClosed after RequestStop produces zero false failures");
+
+        // 10c. kError (unsupported format) -> single explicit failure + flush
+        GeminiDownlinkPipeline err_pipe;
+        err_pipe.InitializeSessionPool();
+        err_pipe.PushDecodedFramesWait(1, 24000, pcm);
+        const bool ok_err = err_pipe.DrainDecodedToSink(
+            [](DecodedPcmFrame&) { return SinkWriteResult::kError; }, true);
+        check(!ok_err && err_pipe.HasStreamFailure() &&
+                  err_pipe.StreamFailureReason() == "Audio playback sink error" &&
+                  err_pipe.Telemetry().sink_failures == 1 && err_pipe.IsDecodedBufferEmpty(),
+              "PR5-03/R2-04: Sink kError triggers single explicit failure and flushes");
+    }
+
+    // ------------------------------------------------------------------------
+    // 11. PR5-02 / C-PR5-02 / R2-01 / Claude §2.1: Both cancellation race windows
+    //     (before provider check AND after provider check / before AudioService submit)
+    //     plus real lease-loss kStaleSession distinction
+    // ------------------------------------------------------------------------
+    {
+        // Simulated AudioService cancellation floor under mutex matching route patch contract.
+        struct FakeAudioService {
+            std::mutex m;
+            std::uint32_t cancelled_turn_id = 0;
+            bool lease_revoked = false;
+            std::vector<std::uint32_t> accepted_turns;
+
+            // Returns: 0=Accepted, 1=StaleSession
+            int Submit(std::uint32_t turn_id) {
+                std::lock_guard<std::mutex> lk(m);
+                if (lease_revoked || turn_id <= cancelled_turn_id) {
+                    return 1;  // kStaleSession
+                }
+                accepted_turns.push_back(turn_id);
+                return 0;  // kAccepted
+            }
+            void Cancel(std::uint32_t turn_id) {
+                std::lock_guard<std::mutex> lk(m);
+                if (turn_id > cancelled_turn_id) {
+                    cancelled_turn_id = turn_id;
+                }
+            }
+        };
+
+        // 11a-pre. Window A: Pause between dequeue and provider floor check, trigger FlushGeneration(1),
+        //          resume -> provider floor check drops frame before AudioService is ever called!
+        {
+            GeminiDownlinkPipeline pipe_a;
+            pipe_a.InitializeSessionPool();
+            FakeAudioService audio_a;
+            std::vector<std::int16_t> one_f(1440, 3);
+            pipe_a.PushDecodedFramesWait(1, 24000, one_f);
+
+            std::mutex m_a;
+            std::condition_variable cv_a;
+            bool entered_sink_cb = false;
+            bool aborted_a = false;
+
+            std::thread consumer_a([&]() {
+                const bool ok_a = pipe_a.DrainDecodedToSink(
+                    [&](DecodedPcmFrame& frame) -> SinkWriteResult {
+                        {
+                            std::unique_lock<std::mutex> lk(m_a);
+                            entered_sink_cb = true;
+                            cv_a.notify_all();
+                            cv_a.wait(lk, [&]() { return aborted_a; });
+                        }
+                        if (pipe_a.IsGenerationCancelled(frame.generation_id)) {
+                            return SinkWriteResult::kDroppedCancelled;
+                        }
+                        audio_a.Submit(frame.generation_id);
+                        return SinkWriteResult::kAccepted;
+                    },
+                    true);
+                check(ok_a, "R2-01 Window A: Drain completes without failure");
+            });
+
+            {
+                std::unique_lock<std::mutex> lk(m_a);
+                cv_a.wait(lk, [&]() { return entered_sink_cb; });
+            }
+            pipe_a.FlushGeneration(1);
+            audio_a.Cancel(1);
+            {
+                std::lock_guard<std::mutex> lk(m_a);
+                aborted_a = true;
+            }
+            cv_a.notify_all();
+            consumer_a.join();
+            check(audio_a.accepted_turns.empty() && !pipe_a.HasStreamFailure() &&
+                      pipe_a.Telemetry().cancelled_frames_dropped >= 1,
+                  "R2-01 Window A: Pre-check cancel drops stale frame without calling AudioService or failing");
+        }
+
+        // 11a. Window B: Abort AFTER provider floor check, BEFORE AudioService::SubmitExternalPcm:
+        //      zero accepted stale frames AND zero session failure, while generation 2 plays cleanly!
+        GeminiDownlinkPipeline pipe;
+        pipe.InitializeSessionPool();
+        FakeAudioService fake_audio;
+        std::vector<std::int16_t> one_frame(1440, 5);
+        pipe.PushDecodedFramesWait(1, 24000, one_frame);
+
+        std::mutex sync_m;
+        std::condition_variable sync_cv;
+        bool passed_provider_check = false;
+        bool abort_completed = false;
+
+        std::thread consumer([&]() {
+            const bool drain_ok = pipe.DrainDecodedToSink(
+                [&](DecodedPcmFrame& frame) -> SinkWriteResult {
+                    // Provider-side floor check (false before abort).
+                    if (pipe.IsGenerationCancelled(frame.generation_id)) {
+                        return SinkWriteResult::kDroppedCancelled;
+                    }
+                    // Pause deterministically AFTER provider check, BEFORE AudioService submit!
+                    {
+                        std::unique_lock<std::mutex> lk(sync_m);
+                        passed_provider_check = true;
+                        sync_cv.notify_all();
+                        sync_cv.wait(lk, [&]() { return abort_completed; });
+                    }
+                    const int res = fake_audio.Submit(frame.generation_id);
+                    if (res == 1) {
+                        // Claude §2.1 split: kStaleSession -> quiet drop iff generation cancelled.
+                        if (pipe.IsGenerationCancelled(frame.generation_id)) {
+                            return SinkWriteResult::kDroppedCancelled;
+                        }
+                        return SinkWriteResult::kClosed;
+                    }
+                    return SinkWriteResult::kAccepted;
+                },
+                true);
+            check(drain_ok, "R2-01/Claude §2.1: Post-check cancel race does not fail drain");
+        });
+
+        // Wait until consumer passed provider floor check, then trigger full abort order:
+        // FlushGeneration(1) FIRST, then AudioService::Cancel(1).
+        {
+            std::unique_lock<std::mutex> lk(sync_m);
+            sync_cv.wait(lk, [&]() { return passed_provider_check; });
+        }
+        pipe.FlushGeneration(1);
+        fake_audio.Cancel(1);
+        {
+            std::lock_guard<std::mutex> lk(sync_m);
+            abort_completed = true;
+        }
+        sync_cv.notify_all();
+        consumer.join();
+
+        check(fake_audio.accepted_turns.empty() && !pipe.HasStreamFailure() &&
+                  pipe.Telemetry().cancelled_frames_dropped >= 1,
+              "R2-01/Claude §2.1: Zero gen-1 frames accepted and zero session failure on check-to-submit race");
+
+        // Generation 2 plays cleanly right after.
+        pipe.PushDecodedFramesWait(2, 24000, one_frame);
+        const bool gen2_ok = pipe.DrainDecodedToSink(
+            [&](DecodedPcmFrame& frame) -> SinkWriteResult {
+                if (pipe.IsGenerationCancelled(frame.generation_id)) {
+                    return SinkWriteResult::kDroppedCancelled;
+                }
+                const int res = fake_audio.Submit(frame.generation_id);
+                if (res == 1) {
+                    return pipe.IsGenerationCancelled(frame.generation_id)
+                               ? SinkWriteResult::kDroppedCancelled
+                               : SinkWriteResult::kClosed;
+                }
+                return SinkWriteResult::kAccepted;
+            },
+            true);
+        check(gen2_ok && fake_audio.accepted_turns.size() == 1 &&
+                  fake_audio.accepted_turns[0] == 2 && !pipe.HasStreamFailure(),
+              "R2-01: Generation 2 plays cleanly after generation 1 cancellation race");
+
+        // 11b. Real lease revocation (kStaleSession for non-cancelled gen 3) -> session failure!
+        fake_audio.lease_revoked = true;
+        pipe.PushDecodedFramesWait(3, 24000, one_frame);
+        const bool gen3_ok = pipe.DrainDecodedToSink(
+            [&](DecodedPcmFrame& frame) -> SinkWriteResult {
+                const int res = fake_audio.Submit(frame.generation_id);
+                if (res == 1) {
+                    return pipe.IsGenerationCancelled(frame.generation_id)
+                               ? SinkWriteResult::kDroppedCancelled
+                               : SinkWriteResult::kClosed;
+                }
+                return SinkWriteResult::kAccepted;
+            },
+            true);
+        check(!gen3_ok && pipe.HasStreamFailure() &&
+                  pipe.StreamFailureReason() == "Audio playback route closed",
+              "Claude §2.1/R2-04: Non-cancelled kStaleSession (lost lease) fails session explicitly");
+    }
+
+    // ------------------------------------------------------------------------
+    // 12. Claude §2.2 (abort at gen 0) + PR5-05 (empty modelTurn opens gen 1)
+    // ------------------------------------------------------------------------
+    {
+        // 12a. Claude §2.2: Abort before any reply has started (cancelled_generation_id == 0)
+        //      must skip CancelExternalPlayback; first reply (gen 1) then plays normally.
+        GeminiTurnCancellationTracker tracker;
+        const auto pre_reply_abort = tracker.OnLocalAbort(1000);
+        check(pre_reply_abort.cancelled_generation_id == 0 && !pre_reply_abort.armed_suppression,
+              "Claude §2.2: Abort before first reply yields gen 0 and does not arm suppression");
+        std::uint32_t gen1 = 0;
+        check(tracker.OnServerModelTurn(1100, gen1) && gen1 == 1,
+              "Claude §2.2: First reply after gen-0 abort opens gen 1 and plays normally");
+
+        // 12b. PR5-05: Empty modelTurn (no audio yet) opens gen 1 -> abort arms suppression ->
+        //      late gen-1 audio is suppressed -> turnComplete closes gen 1 -> gen 2 plays!
+        GeminiTurnCancellationTracker t2;
+        std::uint32_t g = 0;
+        check(t2.OnServerModelTurn(2000, g) && g == 1,
+              "PR5-05: Empty modelTurn before first audio opens generation 1");
+        const auto abort_empty = t2.OnLocalAbort(2050);
+        check(abort_empty.armed_suppression && abort_empty.cancelled_generation_id == 1,
+              "PR5-05: Abort after empty modelTurn arms suppression for generation 1");
+        check(!t2.OnServerModelTurn(2100, g) && g == 1,
+              "PR5-05: Late audio chunks for generation 1 are suppressed");
+        t2.OnServerTerminalEvent(TerminalEventKind::kTurnComplete);
+        check(t2.OnServerModelTurn(2200, g) && g == 2,
+              "PR5-05: Next reply (generation 2) is accepted cleanly after turnComplete");
+    }
+
+    // ------------------------------------------------------------------------
+    // 13. PR5-01 / R2-02: Explicit PSRAM allocator for decoded PCM, headroom check,
+    //     raw-inbox OOM, mid-chunk decoded OOM, and exact single-release (zero leaks)
+    // ------------------------------------------------------------------------
+    {
+        // 13a. Upfront PSRAM headroom check fails cleanly below 1,536 KiB.
+        PipelineConfig cfg;
+        cfg.min_psram_headroom_bytes = 1536 * 1024;
+        GeminiDownlinkPipeline low_headroom(
+            cfg, nullptr, nullptr, nullptr, nullptr, []() -> std::size_t { return 512 * 1024; });
+        check(!low_headroom.InitializeSessionPool() && low_headroom.HasStreamFailure() &&
+                  low_headroom.StreamFailureReason().find("headroom") != std::string::npos,
+              "PR5-01/R2-02: Admission headroom check fails cleanly below 1,536 KiB");
+
+        // 13b. Raw inbox frame allocation failure after one frame already enqueued -> zero leaks!
+        {
+            std::atomic<int> inbox_live{0};
+            std::atomic<int> inbox_n{0};
+            auto inbox_alloc = [&](std::size_t bytes) -> void* {
+                const int n = inbox_n.fetch_add(1) + 1;
+                if (n == 3) {  // 1=probe, 2=frame0, 3=FAIL!
+                    return nullptr;
+                }
+                void* p = std::malloc(bytes);
+                if (p != nullptr) {
+                    inbox_live.fetch_add(1);
+                }
+                return p;
+            };
+            auto inbox_free = [&](void* p) {
+                if (p != nullptr) {
+                    inbox_live.fetch_sub(1);
+                    std::free(p);
+                }
+            };
+            GeminiDownlinkPipeline pipe(PipelineConfig{}, nullptr, nullptr, inbox_alloc, inbox_free);
+            check(pipe.InitializeSessionPool() && inbox_live.load() == 0,
+                  "Inbox OOM test probe succeeded and freed");
+            const char* f = "{\"serverContent\":{}}";
+            check(pipe.PushRawFrame(f, std::strlen(f)) == InboxPushResult::kEnqueued &&
+                      inbox_live.load() == 1,
+                  "First raw inbox frame allocated via tracked allocator");
+            check(pipe.PushRawFrame(f, std::strlen(f)) == InboxPushResult::kAllocFailed &&
+                      pipe.HasStreamFailure() && pipe.IsInboxEmpty() && inbox_live.load() == 0,
+                  "R2-02: Raw inbox OOM fails cleanly and frees previously queued frames");
+        }
+
+        // 13c. Tracking allocator: fail on the 3rd decoded-frame allocation (after probe + 2
+        //      decoded frames) and prove deterministic failure + zero live leaks!
+        std::atomic<int> live_allocs{0};
+        std::atomic<int> total_allocs{0};
+        std::atomic<int> fail_on_alloc_num{4};  // 1=probe, 2=frame0, 3=frame1, 4=FAIL!
+        auto tracked_alloc = [&](std::size_t bytes) -> void* {
+            const int n = total_allocs.fetch_add(1) + 1;
+            if (n == fail_on_alloc_num.load()) {
+                return nullptr;
+            }
+            void* p = std::malloc(bytes);
+            if (p != nullptr) {
+                live_allocs.fetch_add(1);
+            }
+            return p;
+        };
+        auto tracked_free = [&](void* p) {
+            if (p != nullptr) {
+                live_allocs.fetch_sub(1);
+                std::free(p);
+            }
+        };
+
+        {
+            GeminiDownlinkPipeline pipe(
+                PipelineConfig{}, nullptr, nullptr, tracked_alloc, tracked_free,
+                []() -> std::size_t { return 4 * 1024 * 1024; });
+            check(pipe.InitializeSessionPool(), "Headroom + probe pass with 4 MiB PSRAM");
+            check(live_allocs.load() == 0, "Probe allocation released immediately");
+
+            // Push 4 x 60 ms frames: frames 0 and 1 allocate via tracked_alloc, frame 2 hits OOM.
+            std::vector<std::int16_t> four_frames(4 * 1440, 77);
+            const bool pushed = pipe.PushDecodedFramesWait(1, 24000, four_frames);
+            check(!pushed && pipe.HasStreamFailure() &&
+                      pipe.StreamFailureReason().find("PSRAM OOM") != std::string::npos &&
+                      pipe.Telemetry().alloc_failures == 1 && pipe.IsDecodedBufferEmpty(),
+                  "PR5-01/R2-02: Decoded-frame OOM fails cleanly and flushes prior frames");
+            check(live_allocs.load() == 0,
+                  "PR5-01/R2-02: All previously allocated decoded frames freed exactly once");
+        }
+        check(live_allocs.load() == 0, "Zero live allocations after pipeline destruction");
+    }
+
+    // ------------------------------------------------------------------------
+    // 14. C-PR5-03 / R2-05: inbox_max_frame_bytes updated BEFORE oversize reject
+    // ------------------------------------------------------------------------
+    {
+        PipelineConfig cfg;
+        cfg.max_ws_frame_bytes = 256;
+        cfg.max_inbox_bytes = 1024;
+        GeminiDownlinkPipeline pipe(cfg);
+        pipe.InitializeSessionPool();
+
+        std::string small(120, 'a');
+        check(pipe.PushRawFrame(small.data(), small.size()) == InboxPushResult::kEnqueued,
+              "Accepted 120 B frame");
+        check(pipe.Telemetry().inbox_max_frame_bytes == 120 &&
+                  pipe.Telemetry().inbox_oversized_rejections == 0,
+              "C-PR5-03: Tracks max accepted frame size");
+
+        std::string oversized(333, 'b');
+        check(pipe.PushRawFrame(oversized.data(), oversized.size()) == InboxPushResult::kOversized,
+              "Rejected 333 B oversized frame");
+        check(pipe.Telemetry().inbox_max_frame_bytes == 333 &&
+                  pipe.Telemetry().inbox_oversized_rejections == 1 && pipe.HasStreamFailure(),
+              "R2-05: Records rejected oversized frame size in inbox_max_frame_bytes");
+    }
+
+    // ------------------------------------------------------------------------
+    // 15. PR5-04 / R2-03 / Claude §2.3: SessionLifecycleGate fail-closed timeout,
+    //     restart refusal, delayed eventual exit, and idempotent stop checks
+    // ------------------------------------------------------------------------
+    {
+        // 15a. Clean delayed exit succeeds and remains restartable.
+        SessionLifecycleGate gate;
+        check(gate.TryBeginSession(), "Session starts cleanly");
+        gate.MarkDownlinkStarted();
+        check(!gate.TryBeginSession(), "Concurrent second session refused while active");
+
+        std::thread delayed_downlink([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            gate.MarkDownlinkExited();
+        });
+        check(gate.WaitForDownlinkExit(200) && !gate.IsShutdownFaulted(),
+              "Delayed downlink exit within budget succeeds cleanly");
+        delayed_downlink.join();
+        gate.MarkSessionExited();
+        check(gate.WaitForAllExited(50) && gate.CanStartNewSession(),
+              "Clean exit allows subsequent session start");
+
+        // 15b. Timeout latches shutdown_faulted_, refuses restarts fail-closed, and
+        //      WaitUntilAllExited blocks fail-closed until stuck task actually exits.
+        SessionLifecycleGate stuck_gate;
+        check(stuck_gate.TryBeginSession(), "Start session for timeout test");
+        stuck_gate.MarkDownlinkStarted();
+
+        std::atomic<bool> release_stuck{false};
+        std::thread stuck_downlink([&]() {
+            while (!release_stuck.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            stuck_gate.MarkDownlinkExited();
+        });
+
+        check(!stuck_gate.WaitForDownlinkExit(20),
+              "PR5-04: Timed-out downlink join returns false (never treated as clean)");
+        check(stuck_gate.IsShutdownFaulted(),
+              "PR5-04: Timeout latches shutdown_faulted_ fail-closed");
+        stuck_gate.MarkSessionExited();
+        check(!stuck_gate.TryBeginSession() && !stuck_gate.CanStartNewSession(),
+              "PR5-04/R2-03: Restart refused fail-closed after timeout");
+        // Repeated wait/checks remain idempotent and safe.
+        check(!stuck_gate.WaitForAllExited(10) && stuck_gate.IsShutdownFaulted(),
+              "PR5-04: Repeated stop/wait remains fail-closed and idempotent");
+
+        // Release stuck task asynchronously and prove fail-closed destructor wait unblocks cleanly.
+        std::thread releaser([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            release_stuck.store(true);
+        });
+        stuck_gate.WaitUntilAllExited(5);
+        check(!stuck_gate.IsAnyTaskActive() && stuck_gate.IsShutdownFaulted(),
+              "R2-03: Fail-closed destructor wait returns only after stuck task exits (latch stays)");
+        releaser.join();
+        stuck_downlink.join();
     }
 
     std::cout << (failures == 0 ? "All Gemini downlink pipeline tests passed.\n"
