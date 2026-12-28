@@ -49,9 +49,14 @@ This directory contains the independent C1 reviews and the consolidated review d
 8. **Claude Review 4** — [`review_C1_Claude_2026-12-27_Review-4.md`](review_C1_Claude_2026-12-27_Review-4.md)  
    Checks Gemini Feedback 3 against the code and responds to ChatGPT Review 4: agrees with R4-02 and R4-04, adjusts R4-01 (voice-mode generation IDs start at the first model output; one ordered stream, no reconnect) and R4-03 (provenance in docs, not firmware). Recommends ending document rounds and starting PR #5.
 
+## Design closure record (Feedback 4)
+
+- **Gemini Feedback 4** — [`feedback_C1_ChatGPT_Claude_2026-12-27_Review-4.md`](feedback_C1_ChatGPT_Claude_2026-12-27_Review-4.md)  
+  Records final amendments (`R4-01`–`R4-04` with Claude R4 protocol adjustments) and closes pre-implementation design rounds so PR #5 implementation begins immediately.
+
 ## Current overall disposition
 
-**C1: WAIT (design locked for PR #5).** The review rounds have converged on the PR #5 specification in Feedback 3, with ChatGPT Review 4 recording four final implementation-boundary clarifications. Do not flash Qubito until PR #5 passes its host tests and ESP-IDF CI build, the Step 2 recovery package is archived and verified, and the exact single-slot flash command is explicitly approved.
+**C1: WAIT (design closed; implementing PR #5).** All four review rounds have converged across Gemini, ChatGPT, and Claude. Do not flash Qubito until PR #5 passes its host tests and ESP-IDF CI build, the Step 2 recovery package is archived and verified, and the exact single-slot flash command is explicitly approved.
 
 ## Evidence boundary
 
