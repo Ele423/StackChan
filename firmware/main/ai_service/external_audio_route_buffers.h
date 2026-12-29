@@ -1,0 +1,197 @@
+#pragma once
+
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <new>
+#include <optional>
+#include <utility>
+
+#ifdef ESP_PLATFORM
+#include <esp_heap_caps.h>
+#endif
+
+namespace qubito::ai {
+
+// Bounded, zero-ESP-dependency fixed-capacity ring buffer with the same inline
+// storage layout as xiaozhi-esp32's FixedQueue<T, Capacity>, intended to live
+// inside PSRAM-allocated ExternalAudioRouteBuffers rather than internal .bss.
+template <typename T, std::size_t Capacity>
+class ExternalRouteRing {
+    static_assert(Capacity > 0, "ExternalRouteRing capacity must be positive");
+
+public:
+    ExternalRouteRing() = default;
+    ExternalRouteRing(const ExternalRouteRing&) = delete;
+    ExternalRouteRing& operator=(const ExternalRouteRing&) = delete;
+
+    bool empty() const noexcept { return size_ == 0; }
+    bool full() const noexcept { return size_ == Capacity; }
+    std::size_t size() const noexcept { return size_; }
+    static constexpr std::size_t capacity() noexcept { return Capacity; }
+
+    T& front() noexcept {
+        assert(!empty());
+        return *storage_[head_];
+    }
+
+    const T& front() const noexcept {
+        assert(!empty());
+        return *storage_[head_];
+    }
+
+    bool push_back(T value) {
+        if (full()) {
+            return false;
+        }
+        storage_[(head_ + size_) % Capacity].emplace(std::move(value));
+        ++size_;
+        return true;
+    }
+
+    void pop_front() noexcept {
+        if (empty()) {
+            return;
+        }
+        storage_[head_].reset();
+        head_ = (head_ + 1) % Capacity;
+        --size_;
+    }
+
+    void clear() noexcept {
+        while (!empty()) {
+            pop_front();
+        }
+        head_ = 0;
+    }
+
+private:
+    std::array<std::optional<T>, Capacity> storage_;
+    std::size_t head_ = 0;
+    std::size_t size_ = 0;
+};
+
+struct DefaultPsramBufferAllocator {
+    static void* Allocate(std::size_t bytes) noexcept {
+#ifdef ESP_PLATFORM
+        return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+        return ::operator new(bytes, std::nothrow);
+#endif
+    }
+
+    static void Deallocate(void* ptr) noexcept {
+        if (ptr == nullptr) {
+            return;
+        }
+#ifdef ESP_PLATFORM
+        heap_caps_free(ptr);
+#else
+        ::operator delete(ptr);
+#endif
+    }
+};
+
+// Holds a single pointer (sizeof == sizeof(void*)) inside AudioService so
+// XiaoZhi mode pays zero internal .bss and zero PSRAM for external route
+// queues, while Gemini Live allocates its queues once in PSRAM on the first
+// successful AcquireExternalAudioRoute() and retains them until ~AudioService().
+//
+// Locking contract (caller-enforced):
+// - AllocateDetached() / DestroyDetached() run OUTSIDE audio_queue_mutex_.
+// - AdoptOnceLocked(), ReleaseForDestructionLocked(), GetLocked(), and
+//   IsAllocatedLocked() run strictly WITH audio_queue_mutex_ held.
+// - No pointer, reference, or span into the ring buffers may escape the
+//   audio_queue_mutex_ critical section; producers/consumers move frames by value.
+template <typename BuffersT, typename Allocator = DefaultPsramBufferAllocator>
+class LazyExternalBufferSlot {
+public:
+    LazyExternalBufferSlot() noexcept = default;
+    LazyExternalBufferSlot(const LazyExternalBufferSlot&) = delete;
+    LazyExternalBufferSlot& operator=(const LazyExternalBufferSlot&) = delete;
+    LazyExternalBufferSlot(LazyExternalBufferSlot&&) = delete;
+    LazyExternalBufferSlot& operator=(LazyExternalBufferSlot&&) = delete;
+
+    ~LazyExternalBufferSlot() noexcept {
+        if (buffers_ != nullptr) {
+            DestroyDetached(buffers_);
+            buffers_ = nullptr;
+        }
+    }
+
+    static BuffersT* AllocateDetached() noexcept {
+        void* raw = Allocator::Allocate(sizeof(BuffersT));
+        if (raw == nullptr) {
+            return nullptr;
+        }
+        if ((reinterpret_cast<std::uintptr_t>(raw) % alignof(BuffersT)) != 0) {
+            Allocator::Deallocate(raw);
+            return nullptr;
+        }
+        return new (raw) BuffersT();
+    }
+
+    static void DestroyDetached(BuffersT* ptr) noexcept {
+        if (ptr == nullptr) {
+            return;
+        }
+        ptr->~BuffersT();
+        Allocator::Deallocate(ptr);
+    }
+
+    // Publishes a detached allocation once. Returns nullptr if adopted; if
+    // another allocation was already published, returns ptr so the caller can
+    // call DestroyDetached(ptr) outside audio_queue_mutex_.
+    [[nodiscard]] BuffersT* AdoptOnceLocked(BuffersT* ptr) noexcept {
+        if (ptr == nullptr) {
+            return nullptr;
+        }
+        if (buffers_ == nullptr) {
+            buffers_ = ptr;
+            return nullptr;
+        }
+        return (buffers_ == ptr) ? nullptr : ptr;
+    }
+
+    // Detaches the owned pointer under lock so destruction/deallocation can
+    // happen outside audio_queue_mutex_ during ~AudioService().
+    BuffersT* ReleaseForDestructionLocked() noexcept {
+        BuffersT* detached = buffers_;
+        buffers_ = nullptr;
+        return detached;
+    }
+
+    BuffersT* GetLocked() noexcept { return buffers_; }
+    const BuffersT* GetLocked() const noexcept { return buffers_; }
+    bool IsAllocatedLocked() const noexcept { return buffers_ != nullptr; }
+
+private:
+    BuffersT* buffers_ = nullptr;
+};
+
+// Pure playback-frame validity check shared by AudioService::AudioOutputTask()
+// and host unit tests so external lease, generation, session, cancellation, and
+// active-turn semantics remain identical after restoring shared AudioTask.
+struct ExternalPlaybackValidityContext {
+    std::uint32_t active_route_lease = 0;
+    std::uint32_t active_playback_generation = 0;
+    std::uint32_t active_session_id = 0;
+    std::uint32_t active_playback_turn_id = 0;
+    std::uint32_t cancelled_turn_id = 0;
+    bool cancel_all = false;
+};
+
+inline bool ShouldOutputExternalPlaybackFrame(std::uint32_t frame_route_lease,
+                                              std::uint32_t frame_playback_generation,
+                                              std::uint32_t frame_session_id,
+                                              std::uint32_t frame_turn_id,
+                                              const ExternalPlaybackValidityContext& ctx) noexcept {
+    return frame_route_lease != 0 && frame_route_lease == ctx.active_route_lease &&
+           frame_playback_generation == ctx.active_playback_generation &&
+           frame_session_id == ctx.active_session_id && !ctx.cancel_all && frame_turn_id != 0 &&
+           frame_turn_id > ctx.cancelled_turn_id &&
+           (ctx.active_playback_turn_id == 0 || frame_turn_id == ctx.active_playback_turn_id);
+}
+
+}  // namespace qubito::ai
