@@ -81,10 +81,10 @@ jobs:
           idf.py --version
           idf.py -B build-c1-audio -D IDF_TARGET=esp32s3 build
           echo "=== Effective generated sdkconfig (PR #6 / PR #7 safety flags) ==="
-          grep -E "^(# )?CONFIG_(FREERTOS_TASK_CREATE_ALLOW_EXT_MEM|MBEDTLS_EXTERNAL_MEM_ALLOC|MBEDTLS_HARDWARE_AES|MBEDTLS_HARDWARE_GCM)" build-c1-audio/sdkconfig
-          grep -Fx "CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y" build-c1-audio/sdkconfig
-          grep -Fx "CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y" build-c1-audio/sdkconfig
-          grep -Fx "# CONFIG_MBEDTLS_HARDWARE_AES is not set" build-c1-audio/sdkconfig
+          grep -E "^(# )?CONFIG_(FREERTOS_TASK_CREATE_ALLOW_EXT_MEM|MBEDTLS_EXTERNAL_MEM_ALLOC|MBEDTLS_HARDWARE_AES|MBEDTLS_HARDWARE_GCM)" sdkconfig
+          grep -Fx "CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y" sdkconfig
+          grep -Fx "CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y" sdkconfig
+          grep -Fx "# CONFIG_MBEDTLS_HARDWARE_AES is not set" sdkconfig
           test -s build-c1-audio/stack-chan.bin
           sha256sum build-c1-audio/stack-chan.bin | tee build-c1-audio/stack-chan.bin.sha256
           python -m esptool --chip esp32s3 image-info build-c1-audio/stack-chan.bin
