@@ -132,6 +132,11 @@ This directory contains the independent C1 reviews and the consolidated review d
 - **Claude PR #7 Review 5** — [`review_C1_PR7_Claude_2026-12-28_Review-5.md`](review_C1_PR7_Claude_2026-12-28_Review-5.md)  
   Review of head `da592126` (CI run `#52449486823`) with local host and sanitizer runs. Confirms `sendText()` is switched off for voice-only C1 (`Unsupported`, `text_input=false`, no generation opened) and the rollback code removed, closing ChatGPT Review 4's race, and that all earlier voice-path fixes are kept, with tests 18j and 18k. Agrees with ChatGPT Review 5. **APPROVE PR #7 FOR MERGE AS A SOURCE CHANGE; C1 device readiness remains WAIT pending E4 validation, including a XiaoZhi check.**
 
+## C1 E4 XiaoZhi regression validation review
+
+- **ChatGPT Review 1** — [`review_C1_E4_XiaoZhi_ChatGPT_2026-12-29_Review-1.md`](review_C1_E4_XiaoZhi_ChatGPT_2026-12-29_Review-1.md)  
+  Independent review of the Work Item 3 XiaoZhi regression report. Accepts the **FAIL** disposition because the current C1 run completed zero voice turns and experienced sustained UDP `errno=12` send failures. Separates measured internal-heap differences from unproven static-memory and allocation-root-cause attribution, refines the acceptance classifications, and recommends read-only memory attribution before any firmware changes. **Work Item 3 FAIL; C1 device readiness WAIT.**
+
 ## Current overall disposition
 
 **PR #5:** merged (`8aa7233`), Stage 1 XiaoZhi/StackChan regression passed on CoreS3, Stage 2 Gemini Live blocked on internal SRAM fragmentation (`largest=7680 < 8192`). **PR #6 (`60fba4ae`):** open for independent review; ChatGPT Review 1 recommends merge as a source change, while C1 device readiness remains **WAIT** pending E4 validation. Do not change OTA boot selection or flash Qubito based on this review. Frozen B2 remains preserved untouched in `ota_1`.
