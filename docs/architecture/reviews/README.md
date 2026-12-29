@@ -97,6 +97,10 @@ This directory contains the independent C1 reviews and the consolidated review d
 - **Claude PR #6 Review 1** — [`review_C1_PR6_Claude_2026-12-28_Review-1.md`](review_C1_PR6_Claude_2026-12-28_Review-1.md)  
   Independent review of exact head `60fba4ae` (CI run `#52394655486`) against the ESP-IDF v6.1.1 and esp-sr sources, with local host and sanitizer runs. Confirms the run9 diagnosis, the WithCaps pairing and downlink peer-reap, the telemetry, and that AFE start-up maps no flash today because there is no `model` partition. Recommends fixing the reap timeout to count ticks rather than yields (`CONFIG_FREERTOS_HZ` defaults to 100) and keeping the no-model-partition assumption documented. **APPROVE PR #6 FOR MERGE AS A SOURCE CHANGE; C1 device readiness remains WAIT pending E4 validation.**
 
+
+- **ChatGPT PR #7 Review 4** — [`review_C1_PR7_ChatGPT_2026-12-29_Review-4.md`](review_C1_PR7_ChatGPT_2026-12-29_Review-4.md)  
+  Independent review of exact head `40a38d17cb9fc3802fcb9d7ed09b260b3d0366d5`. Confirms Review 3's atomic completion/state transition and transport-checked text-turn admission changes, but identifies a remaining race: a server-observed client generation can still be rolled back after `Send()` reports failure because server observation is not recorded as a rollback barrier. Requires observation-aware generation lifecycle, atomic conditional tracker/pipeline rollback, and a deterministic server-modelTurn-during-failed-send regression test. **REQUEST CHANGES BEFORE MERGE; PR #7 not hardware-validated; C1 remains WAIT.**
+
 ## PR #7 implementation review
 
 - **ChatGPT PR #7 Review 1** — [`review_C1_PR7_ChatGPT_2026-12-28_Review-1.md`](review_C1_PR7_ChatGPT_2026-12-28_Review-1.md)  
