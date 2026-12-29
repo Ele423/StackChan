@@ -834,6 +834,7 @@ void GeminiLiveProvider::processRawServerFrame(
 
     if (event.has_setup_complete) {
         ESP_LOGI(TAG, "Gemini Live setupComplete received");
+        setup_completed_.store(true);
         xEventGroupSetBits(session_events_, kEventSetupComplete);
     }
 
@@ -960,7 +961,7 @@ void GeminiLiveProvider::processRawServerFrame(
             term = cancellation_tracker_.OnServerTerminalEvent(TerminalEventKind::kTurnComplete);
         }
         if (pipe && !term.ignored_stale) {
-            pipe->SetTurnCompletePending(true);
+            pipe->SetTurnCompletePending(true, term.generation_id);
         }
         std::lock_guard<std::mutex> lock(mutex_);
         ++metrics_.turns_completed;
@@ -1183,6 +1184,7 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
     std::uint32_t lease_id = 0;
     TaskHandle_t downlink_handle = nullptr;
     bool downlink_started = false;
+    bool capture_start_failed = false;
     EphemeralTokenGrant grant;
     auto& board = Board::GetInstance();
     auto& audio = app_->GetAudioService();
@@ -1298,6 +1300,7 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
         end_input.user_stop_requested = user_stop_requested_.load();
         end_input.wifi_connected = wifi_connected;
         end_input.setup_completed = setup_completed_.load();
+        end_input.capture_start_failed = capture_start_failed;
         end_input.ws_disconnected = (end_bits & kEventWsDisconnected) != 0;
         end_input.go_away = (end_bits & kEventGoAway) != 0;
         end_input.stream_failure = had_stream_failure;
@@ -1593,14 +1596,18 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
         return;
     }
 
+    // PR7-02: Server protocol setupComplete is distinct from local microphone capture startup.
+    setup_completed_.store(true);
+
     // 8. Start microphone AEC capture turn and enter Listening state.
     if (!audio.StartExternalCapture(lease_id, session_id, capture_turn_id_.load())) {
+        capture_start_failed = true;
         ESP_LOGE(TAG, "Failed to start external microphone capture");
         emitError("Microphone capture failed");
+        scheduleAlert("Gemini Live", "Microphone capture failed", "warning");
         cleanup();
         return;
     }
-    setup_completed_.store(true);
     listening_started_ms_.store(EspNowMs());
     capture_enabled_.store(true);
     scheduleDeviceStateWithCaption(kDeviceStateListening, "Listening...");

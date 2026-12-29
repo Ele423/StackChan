@@ -230,6 +230,7 @@ struct SessionEndInput {
     bool user_stop_requested = false;
     bool wifi_connected = true;
     bool setup_completed = false;
+    bool capture_start_failed = false;
     bool ws_disconnected = false;
     bool go_away = false;
     bool stream_failure = false;
@@ -432,12 +433,15 @@ public:
                generation_id <= cancelled_generation_floor_.load(std::memory_order_acquire);
     }
 
-    // Marks turnComplete received for the currently active playback generation.
-    void SetTurnCompletePending(bool pending);
+    // Marks turnComplete received for generation_id (PR7-01: generation-scoped so an older
+    // or cancelled generation's completion can never release a newer generation's prebuffer
+    // or trigger an early Speaking -> Listening transition).
+    void SetTurnCompletePending(bool pending, std::uint32_t generation_id = 0);
     bool IsTurnCompletePending() const;
+    std::uint32_t TurnCompleteGenerationId() const;
 
-    // C3-01: True ONLY when turnComplete received AND inbox empty AND decoded buffer empty
-    // AND AudioService::IsPlaybackIdle().
+    // C3-01 / PR7-01: True ONLY when turnComplete was received for the latest decoded generation
+    // AND inbox empty AND decoded buffer empty AND AudioService::IsPlaybackIdle().
     bool IsReplyPlaybackFinished(bool audio_service_playback_idle) const;
 
     bool HasStreamFailure() const;
@@ -469,6 +473,8 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<std::uint32_t> cancelled_generation_floor_{0};
     bool turn_complete_pending_ = false;
+    std::uint32_t turn_complete_generation_id_ = 0;
+    std::uint32_t latest_decoded_generation_id_ = 0;
     bool stream_failed_ = false;
     std::string stream_failure_reason_;
 

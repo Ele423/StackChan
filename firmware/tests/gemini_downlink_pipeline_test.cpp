@@ -138,7 +138,7 @@ int main() {
 
         std::vector<std::int16_t> pcm_120ms(2880, 7);
         check(pipe.PushDecodedFramesWait(1, 24000, pcm_120ms), "Queued 2x60ms decoded frames");
-        pipe.SetTurnCompletePending(true);
+        pipe.SetTurnCompletePending(true, 1);
 
         // Even if AudioService reports momentarily idle, decoded buffer still holds audio!
         check(!pipe.IsReplyPlaybackFinished(true),
@@ -1355,9 +1355,9 @@ int main() {
             check(pipe.DrainDecodedToSink(accept_sink, false) && submitted == 0,
                   "PR7-18b: short reply held before turnComplete");
 
-            pipe.SetTurnCompletePending(true);
+            pipe.SetTurnCompletePending(true, 1);
             check(pipe.DrainDecodedToSink(accept_sink, true) && submitted == 2,
-                  "PR7-18b: turnComplete releases short reply immediately");
+                  "PR7-18b: turnComplete(1) releases short reply gen=1 immediately");
             check(pipe.Telemetry().prebuffer_releases == 1 &&
                       pipe.Telemetry().prebuffer_timeout_releases == 0 && fake_ms == 500,
                   "PR7-18b: short reply released with 0 ms wait and 0 timeout releases");
@@ -1514,6 +1514,131 @@ int main() {
             res = ClassifySessionEndReason(alerted_fail);
             check(res.user_notice == nullptr,
                   "PR7-18f: alert_already_shown suppresses duplicate idle caption");
+
+            SessionEndInput cap_fail;
+            cap_fail.setup_completed = true;
+            cap_fail.capture_start_failed = true;
+            res = ClassifySessionEndReason(cap_fail);
+            check(std::string(res.phase) == "post-setup" &&
+                      std::string(res.cause) == "capture_start_failed" &&
+                      res.user_notice != nullptr && is_plain_ascii(res.user_notice),
+                  "PR7-18f/PR7-02: post-setup capture failure classified distinctly with ASCII notice");
+            cap_fail.alert_already_shown = true;
+            check(ClassifySessionEndReason(cap_fail).user_notice == nullptr,
+                  "PR7-18f/PR7-02: alert_already_shown suppresses duplicate capture-fail caption");
+        }
+
+        // 18g. PR7-01 (ChatGPT Review 1): A completion pending while playback is active ->
+        //      cancel/flush A -> enqueue B below threshold -> B stays held until B's own
+        //      completion (and FlushGeneration(1) preserves newer B completion).
+        {
+            std::uint64_t fake_ms = 3000;
+            PipelineConfig cfg;
+            cfg.prebuffer_frames = 4;
+            cfg.prebuffer_max_wait_ms = 300;
+            GeminiDownlinkPipeline pipe(cfg, [&]() { return fake_ms; },
+                                        [&](std::uint32_t ms) { fake_ms += ms; });
+            check(pipe.InitializeSessionPool(), "PR7-18g: init pool");
+
+            const std::vector<std::int16_t> frame_60ms(1440, 11);
+            int submitted_gen1 = 0;
+            int submitted_gen2 = 0;
+            auto sink = [&](DecodedPcmFrame& f) {
+                if (f.generation_id == 1) ++submitted_gen1;
+                if (f.generation_id == 2) ++submitted_gen2;
+                return SinkWriteResult::kAccepted;
+            };
+
+            // 1. Queue A (gen=1) and signal A's turnComplete(1); drain A while AudioService is
+            //    still playing (audio_idle=false), so A's completion remains pending.
+            check(pipe.PushDecodedFramesWait(1, 24000, frame_60ms), "PR7-18g: push gen=1 frame");
+            pipe.SetTurnCompletePending(true, 1);
+            check(pipe.DrainDecodedToSink(sink, true) && submitted_gen1 == 1,
+                  "PR7-18g: gen=1 short reply drains immediately on turnComplete(1)");
+            check(!pipe.IsReplyPlaybackFinished(false) && pipe.IsTurnCompletePending() &&
+                      pipe.TurnCompleteGenerationId() == 1,
+                  "PR7-18g: gen=1 completion remains pending while AudioService is still playing");
+
+            // 2. Interrupt/cancel A via FlushGeneration(1) -> invalidates A's completion flag.
+            pipe.FlushGeneration(1);
+            check(!pipe.IsTurnCompletePending() && pipe.TurnCompleteGenerationId() == 0,
+                  "PR7-18g: FlushGeneration(1) clears stale gen=1 completion state");
+            // Late/duplicate turnComplete(1) for cancelled gen=1 must be ignored.
+            pipe.SetTurnCompletePending(true, 1);
+            check(!pipe.IsTurnCompletePending(),
+                  "PR7-18g: stale turnComplete(1) for cancelled gen=1 is ignored");
+
+            // 3. Queue B (gen=2) below threshold (2 < 4) before 300 ms timeout -> B stays held.
+            check(pipe.PushDecodedFramesWait(2, 24000, frame_60ms), "PR7-18g: push gen=2 frame 1");
+            check(pipe.PushDecodedFramesWait(2, 24000, frame_60ms), "PR7-18g: push gen=2 frame 2");
+            fake_ms += 50;
+            check(pipe.DrainDecodedToSink(sink, false) && submitted_gen2 == 0,
+                  "PR7-18g: gen=2 remains buffered below threshold after gen=1 flush");
+
+            // 4. Signal B's own turnComplete(2) -> B releases immediately with 0 timeout.
+            pipe.SetTurnCompletePending(true, 2);
+            // Older FlushGeneration(1) must NOT clear newer gen=2's completion state.
+            pipe.FlushGeneration(1);
+            check(pipe.IsTurnCompletePending() && pipe.TurnCompleteGenerationId() == 2,
+                  "PR7-18g: FlushGeneration(1) preserves newer gen=2 completion state");
+            check(pipe.DrainDecodedToSink(sink, true) && submitted_gen2 == 2,
+                  "PR7-18g: gen=2 short reply releases promptly on its own turnComplete(2)");
+            check(pipe.Telemetry().prebuffer_timeout_releases == 0 &&
+                      pipe.IsReplyPlaybackFinished(true),
+                  "PR7-18g: gen=2 released without timeout and finishes cleanly on audio idle");
+        }
+
+        // 18h. PR7-01 / C3-01 (Claude Review 1): A completion pending while B arrives WITHOUT
+        //      a flush -> stale A completion neither releases B's prebuffer nor ends Speaking
+        //      early after B drains before B's own turnComplete(2).
+        {
+            std::uint64_t fake_ms = 4000;
+            PipelineConfig cfg;
+            cfg.prebuffer_frames = 4;
+            cfg.prebuffer_max_wait_ms = 300;
+            GeminiDownlinkPipeline pipe(cfg, [&]() { return fake_ms; },
+                                        [&](std::uint32_t ms) { fake_ms += ms; });
+            check(pipe.InitializeSessionPool(), "PR7-18h: init pool");
+
+            const std::vector<std::int16_t> frame_60ms(1440, 22);
+            int submitted_gen1 = 0;
+            int submitted_gen2 = 0;
+            auto sink = [&](DecodedPcmFrame& f) {
+                if (f.generation_id == 1) ++submitted_gen1;
+                if (f.generation_id == 2) ++submitted_gen2;
+                return SinkWriteResult::kAccepted;
+            };
+
+            // Gen A completes and drains, while AudioService is still playing A (no flush).
+            check(pipe.PushDecodedFramesWait(1, 24000, frame_60ms), "PR7-18h: push gen=1");
+            pipe.SetTurnCompletePending(true, 1);
+            check(pipe.DrainDecodedToSink(sink, true) && submitted_gen1 == 1,
+                  "PR7-18h: gen=1 drained");
+            check(!pipe.IsReplyPlaybackFinished(false) && pipe.IsTurnCompletePending(),
+                  "PR7-18h: gen=1 completion still pending while AudioService busy");
+
+            // Gen B (gen=2) arrives WITHOUT flushing A -> stale A completion MUST NOT release B.
+            check(pipe.PushDecodedFramesWait(2, 24000, frame_60ms), "PR7-18h: push gen=2 frame 1");
+            check(pipe.PushDecodedFramesWait(2, 24000, frame_60ms), "PR7-18h: push gen=2 frame 2");
+            fake_ms += 40;
+            check(pipe.DrainDecodedToSink(sink, false) && submitted_gen2 == 0,
+                  "PR7-18h: stale gen=1 completion does NOT release gen=2 prebuffer");
+
+            // Gen B reaches threshold (4 frames) and drains to AudioService BEFORE turnComplete(2).
+            check(pipe.PushDecodedFramesWait(2, 24000, frame_60ms), "PR7-18h: push gen=2 frame 3");
+            check(pipe.PushDecodedFramesWait(2, 24000, frame_60ms), "PR7-18h: push gen=2 frame 4");
+            check(pipe.DrainDecodedToSink(sink, true) && submitted_gen2 == 4,
+                  "PR7-18h: gen=2 releases and drains at threshold 4");
+
+            // C3-01 check: even if AudioService momentarily reports idle, gen=1's stale completion
+            // MUST NOT mark reply playback finished for gen=2!
+            check(!pipe.IsReplyPlaybackFinished(true),
+                  "PR7-18h: C3-01 stale gen=1 completion does NOT end Speaking during gen=2");
+
+            // Only after gen=2's own turnComplete(2) arrives does IsReplyPlaybackFinished succeed.
+            pipe.SetTurnCompletePending(true, 2);
+            check(pipe.IsReplyPlaybackFinished(true),
+                  "PR7-18h: IsReplyPlaybackFinished becomes true once gen=2 turnComplete(2) arrives");
         }
     }
 

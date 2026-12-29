@@ -344,6 +344,11 @@ SessionEndClassification ClassifySessionEndReason(const SessionEndInput& input) 
         out.user_notice = input.alert_already_shown ? nullptr : "Wi-Fi disconnected";
         return out;
     }
+    if (input.capture_start_failed) {
+        out.cause = "capture_start_failed";
+        out.user_notice = input.alert_already_shown ? nullptr : "Microphone capture failed";
+        return out;
+    }
     if (input.stream_failure) {
         out.cause = "stream_failure";
         out.user_notice = input.alert_already_shown ? nullptr : "Audio stream lost";
@@ -504,6 +509,8 @@ bool GeminiDownlinkPipeline::InitializeSessionPool() {
     stop_requested_.store(false, std::memory_order_release);
     cancelled_generation_floor_.store(0, std::memory_order_release);
     turn_complete_pending_ = false;
+    turn_complete_generation_id_ = 0;
+    latest_decoded_generation_id_ = 0;
     stream_failed_ = false;
     stream_failure_reason_.clear();
     stall_started_ms_ = 0;
@@ -546,6 +553,9 @@ void GeminiDownlinkPipeline::ReleaseSessionPool() {
     raw_inbox_bytes_ = 0;
     decoded_queue_.clear();
     decoded_queue_bytes_ = 0;
+    turn_complete_pending_ = false;
+    turn_complete_generation_id_ = 0;
+    latest_decoded_generation_id_ = 0;
     prebuffer_released_generation_ = 0;
     prebuffer_waiting_generation_ = 0;
     prebuffer_started_ms_ = 0;
@@ -583,6 +593,8 @@ void GeminiDownlinkPipeline::MarkStreamFailureLocked(const std::string& reason, 
     raw_inbox_.clear();
     raw_inbox_bytes_ = 0;
     turn_complete_pending_ = false;
+    turn_complete_generation_id_ = 0;
+    latest_decoded_generation_id_ = 0;
     prebuffer_released_generation_ = 0;
     prebuffer_waiting_generation_ = 0;
     prebuffer_started_ms_ = 0;
@@ -779,6 +791,9 @@ bool GeminiDownlinkPipeline::PushDecodedFramesWait(std::uint32_t generation_id,
             frame.generation_id = generation_id;
             frame.sample_rate_hz = sample_rate_hz;
             frame.pcm = std::move(chunk_buf);
+            if (generation_id > latest_decoded_generation_id_) {
+                latest_decoded_generation_id_ = generation_id;
+            }
             decoded_queue_bytes_ += chunk_bytes;
             if (decoded_queue_bytes_ > telemetry_.decoded_peak_bytes) {
                 telemetry_.decoded_peak_bytes = decoded_queue_bytes_;
@@ -825,8 +840,11 @@ bool GeminiDownlinkPipeline::ShouldHoldForPrebufferLocked(std::uint32_t front_ge
     const bool timed_out =
         (config_.prebuffer_max_wait_ms > 0 && now_ms >= prebuffer_started_ms_ &&
          (now_ms - prebuffer_started_ms_) >= config_.prebuffer_max_wait_ms);
+    // PR7-01: Only a turnComplete belonging specifically to front_gen may release its prebuffer.
+    const bool gen_turn_complete =
+        turn_complete_pending_ && (turn_complete_generation_id_ == front_gen);
 
-    const bool ready = (gen_frames >= config_.prebuffer_frames) || turn_complete_pending_ ||
+    const bool ready = (gen_frames >= config_.prebuffer_frames) || gen_turn_complete ||
                        has_newer_gen || near_capacity || timed_out;
     if (!ready) {
         return true;
@@ -836,7 +854,7 @@ bool GeminiDownlinkPipeline::ShouldHoldForPrebufferLocked(std::uint32_t front_ge
     prebuffer_waiting_generation_ = 0;
     prebuffer_started_ms_ = 0;
     ++telemetry_.prebuffer_releases;
-    if (timed_out && gen_frames < config_.prebuffer_frames && !turn_complete_pending_ &&
+    if (timed_out && gen_frames < config_.prebuffer_frames && !gen_turn_complete &&
         !has_newer_gen && !near_capacity) {
         ++telemetry_.prebuffer_timeout_releases;
     }
@@ -1006,6 +1024,12 @@ void GeminiDownlinkPipeline::FlushGeneration(std::uint32_t cancelled_generation_
                 ++it;
             }
         }
+        // PR7-01: Invalidate completion state for cancelled generations without clearing
+        // a newer generation's completion state.
+        if (turn_complete_pending_ && turn_complete_generation_id_ <= cancelled_generation_id) {
+            turn_complete_pending_ = false;
+            turn_complete_generation_id_ = 0;
+        }
         if (prebuffer_waiting_generation_ <= cancelled_generation_id) {
             prebuffer_waiting_generation_ = 0;
             prebuffer_started_ms_ = 0;
@@ -1026,6 +1050,8 @@ void GeminiDownlinkPipeline::FlushAllAudio() {
         decoded_queue_.clear();
         decoded_queue_bytes_ = 0;
         turn_complete_pending_ = false;
+        turn_complete_generation_id_ = 0;
+        latest_decoded_generation_id_ = 0;
         stall_started_ms_ = 0;
         prebuffer_released_generation_ = 0;
         prebuffer_waiting_generation_ = 0;
@@ -1034,9 +1060,22 @@ void GeminiDownlinkPipeline::FlushAllAudio() {
     decoded_not_full_cv_.notify_all();
 }
 
-void GeminiDownlinkPipeline::SetTurnCompletePending(bool pending) {
+void GeminiDownlinkPipeline::SetTurnCompletePending(bool pending, std::uint32_t generation_id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    turn_complete_pending_ = pending;
+    if (!pending) {
+        turn_complete_pending_ = false;
+        turn_complete_generation_id_ = 0;
+        return;
+    }
+    // PR7-01: Ignore stale completions for cancelled or older generations.
+    if (generation_id != 0 && IsGenerationCancelled(generation_id)) {
+        return;
+    }
+    if (turn_complete_pending_ && generation_id < turn_complete_generation_id_) {
+        return;
+    }
+    turn_complete_pending_ = true;
+    turn_complete_generation_id_ = generation_id;
 }
 
 bool GeminiDownlinkPipeline::IsTurnCompletePending() const {
@@ -1044,10 +1083,18 @@ bool GeminiDownlinkPipeline::IsTurnCompletePending() const {
     return turn_complete_pending_;
 }
 
+std::uint32_t GeminiDownlinkPipeline::TurnCompleteGenerationId() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return turn_complete_generation_id_;
+}
+
 bool GeminiDownlinkPipeline::IsReplyPlaybackFinished(bool audio_service_playback_idle) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return turn_complete_pending_ && raw_inbox_.empty() && decoded_queue_.empty() &&
-           audio_service_playback_idle;
+    // C3-01 / PR7-01: Require pending completion to cover the latest decoded generation so
+    // an older generation's completion cannot end Speaking early when a newer reply arrives.
+    return turn_complete_pending_ &&
+           (turn_complete_generation_id_ >= latest_decoded_generation_id_) && raw_inbox_.empty() &&
+           decoded_queue_.empty() && audio_service_playback_idle;
 }
 
 bool GeminiDownlinkPipeline::HasStreamFailure() const {
