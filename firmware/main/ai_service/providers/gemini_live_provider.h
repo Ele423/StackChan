@@ -71,9 +71,11 @@ private:
         std::uint32_t uplink_frames_sent = 0;
         std::uint32_t uplink_frames_muted_half_duplex = 0;
         std::uint32_t uplink_send_failures = 0;
+        std::uint32_t uplink_send_max_ms = 0;
         std::uint32_t downlink_chunks_received = 0;
         std::uint32_t downlink_chunks_suppressed = 0;
         std::uint32_t downlink_format_mismatches = 0;
+        std::uint32_t downlink_parse_max_us = 0;
         std::uint32_t turns_completed = 0;
         std::uint32_t barge_in_count = 0;
         bool raw_mime_logged = false;
@@ -83,6 +85,8 @@ private:
     void setState(AIServiceState next_state);
     void emitError(const std::string& message);
     void scheduleDeviceState(DeviceState target_state);
+    void scheduleDeviceStateWithCaption(DeviceState target_state,
+                                        const std::string& system_caption);
     void scheduleDisplayMessage(const char* role, const std::string& text);
     void scheduleAlert(const char* status, const std::string& message, const char* emotion);
 
@@ -120,10 +124,14 @@ private:
     std::atomic<bool> armed_{false};
     std::atomic<bool> session_running_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> user_stop_requested_{false};
+    std::atomic<bool> setup_completed_{false};
+    std::atomic<bool> alert_shown_this_session_{false};
     std::atomic<bool> capture_enabled_{false};
     std::atomic<bool> half_duplex_mic_mute_{false};
     std::atomic<AIServiceState> state_{AIServiceState::Uninitialized};
 
+    std::atomic<std::uint64_t> listening_started_ms_{0};
     std::atomic<std::uint32_t> next_session_id_{1};
     std::atomic<std::uint32_t> active_session_id_{0};
     std::atomic<std::uint32_t> active_lease_id_{0};

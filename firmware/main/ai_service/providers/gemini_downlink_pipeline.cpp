@@ -311,6 +311,76 @@ bool WaitAndReapSuspendedCapsTask(const std::function<bool()>& is_suspended_fn,
     return true;
 }
 
+ToggleChatDecision EvaluateToggleChatAction(bool session_running, ToggleChatPhase phase,
+                                            std::uint64_t now_ms,
+                                            std::uint64_t listening_started_ms,
+                                            std::uint32_t listening_grace_ms) {
+    if (!session_running) {
+        return ToggleChatDecision::kStartSession;
+    }
+    if (phase == ToggleChatPhase::kConnecting || phase == ToggleChatPhase::kIdle) {
+        return ToggleChatDecision::kIgnoreWhileConnecting;
+    }
+    if (phase == ToggleChatPhase::kSpeaking) {
+        return ToggleChatDecision::kAbortSpeaking;
+    }
+    if (listening_grace_ms > 0 && listening_started_ms != 0 && now_ms >= listening_started_ms &&
+        (now_ms - listening_started_ms) < listening_grace_ms) {
+        return ToggleChatDecision::kIgnoreDuringListeningGrace;
+    }
+    return ToggleChatDecision::kStopSession;
+}
+
+SessionEndClassification ClassifySessionEndReason(const SessionEndInput& input) {
+    SessionEndClassification out;
+    out.phase = input.setup_completed ? "post-setup" : "pre-setup";
+    if (input.user_stop_requested) {
+        out.cause = "user_stop";
+        out.user_notice = nullptr;
+        return out;
+    }
+    if (!input.wifi_connected) {
+        out.cause = "wifi_disconnected";
+        out.user_notice = input.alert_already_shown ? nullptr : "Wi-Fi disconnected";
+        return out;
+    }
+    if (input.capture_start_failed) {
+        out.cause = "capture_start_failed";
+        out.user_notice = input.alert_already_shown ? nullptr : "Microphone capture failed";
+        return out;
+    }
+    if (input.stream_failure) {
+        out.cause = "stream_failure";
+        out.user_notice = input.alert_already_shown ? nullptr : "Audio stream lost";
+        return out;
+    }
+    if (input.downlink_exited_unexpectedly) {
+        out.cause = "downlink_exited";
+        out.user_notice = input.alert_already_shown ? nullptr : "Audio playback stopped";
+        return out;
+    }
+    if (input.go_away) {
+        out.cause = "go_away";
+        out.user_notice = input.alert_already_shown ? nullptr : "Session ended - tap to talk";
+        return out;
+    }
+    if (input.ws_disconnected) {
+        out.cause = "remote_ws_disconnect";
+        out.user_notice =
+            input.alert_already_shown ? nullptr : "Connection lost - tap to retry";
+        return out;
+    }
+    if (!input.setup_completed) {
+        out.cause = "setup_failed";
+        out.user_notice =
+            input.alert_already_shown ? nullptr : "Connection failed - tap to retry";
+        return out;
+    }
+    out.cause = "normal";
+    out.user_notice = nullptr;
+    return out;
+}
+
 // ============================================================================
 // SplitPcm16Frames
 // ============================================================================
@@ -439,9 +509,15 @@ bool GeminiDownlinkPipeline::InitializeSessionPool() {
     stop_requested_.store(false, std::memory_order_release);
     cancelled_generation_floor_.store(0, std::memory_order_release);
     turn_complete_pending_ = false;
+    turn_complete_generation_id_ = 0;
+    latest_opened_generation_id_ = 0;
+    latest_decoded_generation_id_ = 0;
     stream_failed_ = false;
     stream_failure_reason_.clear();
     stall_started_ms_ = 0;
+    prebuffer_released_generation_ = 0;
+    prebuffer_waiting_generation_ = 0;
+    prebuffer_started_ms_ = 0;
     telemetry_ = PipelineTelemetry{};
     raw_inbox_.clear();
     raw_inbox_bytes_ = 0;
@@ -478,6 +554,13 @@ void GeminiDownlinkPipeline::ReleaseSessionPool() {
     raw_inbox_bytes_ = 0;
     decoded_queue_.clear();
     decoded_queue_bytes_ = 0;
+    turn_complete_pending_ = false;
+    turn_complete_generation_id_ = 0;
+    latest_opened_generation_id_ = 0;
+    latest_decoded_generation_id_ = 0;
+    prebuffer_released_generation_ = 0;
+    prebuffer_waiting_generation_ = 0;
+    prebuffer_started_ms_ = 0;
 }
 
 void GeminiDownlinkPipeline::RequestStop() {
@@ -512,6 +595,12 @@ void GeminiDownlinkPipeline::MarkStreamFailureLocked(const std::string& reason, 
     raw_inbox_.clear();
     raw_inbox_bytes_ = 0;
     turn_complete_pending_ = false;
+    turn_complete_generation_id_ = 0;
+    latest_opened_generation_id_ = 0;
+    latest_decoded_generation_id_ = 0;
+    prebuffer_released_generation_ = 0;
+    prebuffer_waiting_generation_ = 0;
+    prebuffer_started_ms_ = 0;
     stop_requested_.store(true, std::memory_order_release);
 }
 
@@ -705,6 +794,9 @@ bool GeminiDownlinkPipeline::PushDecodedFramesWait(std::uint32_t generation_id,
             frame.generation_id = generation_id;
             frame.sample_rate_hz = sample_rate_hz;
             frame.pcm = std::move(chunk_buf);
+            if (generation_id > latest_decoded_generation_id_) {
+                latest_decoded_generation_id_ = generation_id;
+            }
             decoded_queue_bytes_ += chunk_bytes;
             if (decoded_queue_bytes_ > telemetry_.decoded_peak_bytes) {
                 telemetry_.decoded_peak_bytes = decoded_queue_bytes_;
@@ -717,9 +809,65 @@ bool GeminiDownlinkPipeline::PushDecodedFramesWait(std::uint32_t generation_id,
     return true;
 }
 
+bool GeminiDownlinkPipeline::ShouldHoldForPrebufferLocked(std::uint32_t front_gen) {
+    if (config_.prebuffer_frames <= 1 || front_gen == 0 ||
+        front_gen == prebuffer_released_generation_) {
+        return false;
+    }
+
+    const std::uint64_t now_ms = clock_ms_();
+    if (prebuffer_waiting_generation_ != front_gen) {
+        prebuffer_waiting_generation_ = front_gen;
+        prebuffer_started_ms_ = now_ms;
+    }
+
+    std::uint32_t gen_frames = 0;
+    bool has_newer_gen = false;
+    for (const auto& f : decoded_queue_) {
+        if (f.generation_id == front_gen) {
+            ++gen_frames;
+        } else if (f.generation_id > front_gen) {
+            has_newer_gen = true;
+            break;
+        }
+    }
+
+    const auto& front = decoded_queue_.front();
+    const std::uint32_t clamped_ms = std::clamp<std::uint32_t>(config_.target_chunk_ms, 10, 120);
+    const std::size_t target_chunk_bytes =
+        std::max<std::size_t>(sizeof(std::int16_t),
+                              ((static_cast<std::size_t>(front.sample_rate_hz) * clamped_ms) / 1000) *
+                                  sizeof(std::int16_t));
+    const std::size_t probe_bytes = std::max(front.pcm.byte_size(), target_chunk_bytes);
+    const bool near_capacity = (decoded_queue_bytes_ + probe_bytes > config_.max_decoded_bytes);
+    const bool timed_out =
+        (config_.prebuffer_max_wait_ms > 0 && now_ms >= prebuffer_started_ms_ &&
+         (now_ms - prebuffer_started_ms_) >= config_.prebuffer_max_wait_ms);
+    // PR7-01: Only a turnComplete belonging specifically to front_gen may release its prebuffer.
+    const bool gen_turn_complete =
+        turn_complete_pending_ && (turn_complete_generation_id_ == front_gen);
+
+    const bool ready = (gen_frames >= config_.prebuffer_frames) || gen_turn_complete ||
+                       has_newer_gen || near_capacity || timed_out;
+    if (!ready) {
+        return true;
+    }
+
+    prebuffer_released_generation_ = front_gen;
+    prebuffer_waiting_generation_ = 0;
+    prebuffer_started_ms_ = 0;
+    ++telemetry_.prebuffer_releases;
+    if (timed_out && gen_frames < config_.prebuffer_frames && !gen_turn_complete &&
+        !has_newer_gen && !near_capacity) {
+        ++telemetry_.prebuffer_timeout_releases;
+    }
+    return false;
+}
+
 bool GeminiDownlinkPipeline::DrainDecodedToSink(const SinkSubmitFn& submit_fn, bool drain_all) {
     while (!stop_requested_.load(std::memory_order_acquire)) {
         DecodedPcmFrame front;
+        bool holding_prebuffer = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stream_failed_) {
@@ -740,11 +888,25 @@ bool GeminiDownlinkPipeline::DrainDecodedToSink(const SinkSubmitFn& submit_fn, b
                 stall_started_ms_ = 0;
                 return true;
             }
-            front = std::move(decoded_queue_.front());
-            const std::size_t front_bytes = front.pcm.byte_size();
-            decoded_queue_bytes_ =
-                decoded_queue_bytes_ >= front_bytes ? decoded_queue_bytes_ - front_bytes : 0;
-            decoded_queue_.pop_front();
+            // PR #7: Hold turn start briefly to build a jitter cushion before handing to
+            // AudioService (releases immediately on threshold, turnComplete, capacity, or timeout).
+            if (ShouldHoldForPrebufferLocked(decoded_queue_.front().generation_id)) {
+                stall_started_ms_ = 0;
+                if (!drain_all) {
+                    return true;
+                }
+                holding_prebuffer = true;
+            } else {
+                front = std::move(decoded_queue_.front());
+                const std::size_t front_bytes = front.pcm.byte_size();
+                decoded_queue_bytes_ =
+                    decoded_queue_bytes_ >= front_bytes ? decoded_queue_bytes_ - front_bytes : 0;
+                decoded_queue_.pop_front();
+            }
+        }
+        if (holding_prebuffer) {
+            sleep_ms_(config_.decoded_wait_slice_ms);
+            continue;
         }
 
         // PR5-02 / C-PR5-02: Re-check cancellation floor immediately before invoking sink.
@@ -865,6 +1027,19 @@ void GeminiDownlinkPipeline::FlushGeneration(std::uint32_t cancelled_generation_
                 ++it;
             }
         }
+        // PR7-01: Invalidate completion state for cancelled generations without clearing
+        // a newer generation's completion state.
+        if (turn_complete_pending_ && turn_complete_generation_id_ <= cancelled_generation_id) {
+            turn_complete_pending_ = false;
+            turn_complete_generation_id_ = 0;
+        }
+        if (prebuffer_waiting_generation_ <= cancelled_generation_id) {
+            prebuffer_waiting_generation_ = 0;
+            prebuffer_started_ms_ = 0;
+        }
+        if (prebuffer_released_generation_ <= cancelled_generation_id) {
+            prebuffer_released_generation_ = 0;
+        }
         if (decoded_queue_.empty()) {
             stall_started_ms_ = 0;
         }
@@ -878,14 +1053,50 @@ void GeminiDownlinkPipeline::FlushAllAudio() {
         decoded_queue_.clear();
         decoded_queue_bytes_ = 0;
         turn_complete_pending_ = false;
+        turn_complete_generation_id_ = 0;
+        latest_opened_generation_id_ = 0;
+        latest_decoded_generation_id_ = 0;
         stall_started_ms_ = 0;
+        prebuffer_released_generation_ = 0;
+        prebuffer_waiting_generation_ = 0;
+        prebuffer_started_ms_ = 0;
     }
     decoded_not_full_cv_.notify_all();
 }
 
-void GeminiDownlinkPipeline::SetTurnCompletePending(bool pending) {
+bool GeminiDownlinkPipeline::MarkGenerationOpened(std::uint32_t generation_id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    turn_complete_pending_ = pending;
+    if (generation_id == 0 || IsGenerationCancelled(generation_id)) {
+        return false;
+    }
+    if (generation_id > latest_opened_generation_id_) {
+        latest_opened_generation_id_ = generation_id;
+        return true;
+    }
+    return false;
+}
+
+std::uint32_t GeminiDownlinkPipeline::LatestOpenedGenerationId() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return latest_opened_generation_id_;
+}
+
+void GeminiDownlinkPipeline::SetTurnCompletePending(bool pending, std::uint32_t generation_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!pending) {
+        turn_complete_pending_ = false;
+        turn_complete_generation_id_ = 0;
+        return;
+    }
+    // PR7-01: Ignore stale completions for cancelled or older generations.
+    if (generation_id != 0 && IsGenerationCancelled(generation_id)) {
+        return;
+    }
+    if (turn_complete_pending_ && generation_id < turn_complete_generation_id_) {
+        return;
+    }
+    turn_complete_pending_ = true;
+    turn_complete_generation_id_ = generation_id;
 }
 
 bool GeminiDownlinkPipeline::IsTurnCompletePending() const {
@@ -893,10 +1104,36 @@ bool GeminiDownlinkPipeline::IsTurnCompletePending() const {
     return turn_complete_pending_;
 }
 
+std::uint32_t GeminiDownlinkPipeline::TurnCompleteGenerationId() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return turn_complete_generation_id_;
+}
+
 bool GeminiDownlinkPipeline::IsReplyPlaybackFinished(bool audio_service_playback_idle) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return turn_complete_pending_ && raw_inbox_.empty() && decoded_queue_.empty() &&
-           audio_service_playback_idle;
+    // C3-01 / PR7-01 / PR7-R2-01: Require pending completion to cover BOTH the latest opened
+    // generation (even before its first audio chunk arrives) and the latest decoded generation.
+    const std::uint32_t required_gen =
+        std::max(latest_opened_generation_id_, latest_decoded_generation_id_);
+    return turn_complete_pending_ && (turn_complete_generation_id_ >= required_gen) &&
+           raw_inbox_.empty() && decoded_queue_.empty() && audio_service_playback_idle;
+}
+
+bool GeminiDownlinkPipeline::ConsumeReplyPlaybackFinished(
+    bool audio_service_playback_idle, std::uint32_t* out_consumed_generation_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::uint32_t required_gen =
+        std::max(latest_opened_generation_id_, latest_decoded_generation_id_);
+    if (!turn_complete_pending_ || (turn_complete_generation_id_ < required_gen) ||
+        !raw_inbox_.empty() || !decoded_queue_.empty() || !audio_service_playback_idle) {
+        return false;
+    }
+    if (out_consumed_generation_id != nullptr) {
+        *out_consumed_generation_id = turn_complete_generation_id_;
+    }
+    turn_complete_pending_ = false;
+    turn_complete_generation_id_ = 0;
+    return true;
 }
 
 bool GeminiDownlinkPipeline::HasStreamFailure() const {
@@ -929,6 +1166,29 @@ std::size_t GeminiDownlinkPipeline::DecodedBufferFreeBytes() const {
 PipelineTelemetry GeminiDownlinkPipeline::Telemetry() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return telemetry_;
+}
+
+bool TryConsumeReplyPlaybackFinished(
+    GeminiDownlinkPipeline& pipe, std::mutex& tracker_mutex, bool audio_service_playback_idle,
+    const std::function<void(std::uint32_t)>& on_finished_locked,
+    std::uint32_t* out_consumed_generation_id) {
+    std::lock_guard<std::mutex> lock(tracker_mutex);
+    std::uint32_t consumed_gen = 0;
+    if (!pipe.ConsumeReplyPlaybackFinished(audio_service_playback_idle, &consumed_gen)) {
+        return false;
+    }
+    if (out_consumed_generation_id != nullptr) {
+        *out_consumed_generation_id = consumed_gen;
+    }
+    if (on_finished_locked) {
+        on_finished_locked(consumed_gen);
+    }
+    return true;
+}
+
+bool AdmitC1ClientTextTurn(GeminiTurnCancellationTracker& /*tracker*/,
+                           GeminiDownlinkPipeline* /*pipe*/, std::mutex& /*tracker_mutex*/) {
+    return false;
 }
 
 }  // namespace qubito::ai

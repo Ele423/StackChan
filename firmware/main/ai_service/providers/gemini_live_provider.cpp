@@ -24,6 +24,10 @@
 #if !defined(CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM) || !CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
 #error "GeminiLiveProvider PSRAM task stacks require CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y"
 #endif
+#if defined(CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC) && CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC && \
+    defined(CONFIG_MBEDTLS_HARDWARE_AES) && CONFIG_MBEDTLS_HARDWARE_AES
+#error "GeminiLiveProvider requires CONFIG_MBEDTLS_HARDWARE_AES=n when CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y to prevent esp-aes DMA internal SRAM allocation failures"
+#endif
 
 namespace qubito::ai {
 namespace {
@@ -41,10 +45,13 @@ constexpr EventBits_t kEventStreamFailure = (1 << 6);
 // PR #6: Move ONLY gemini_live (12 KiB) and gemini_downlink (8 KiB) stacks to PSRAM via
 // xTaskCreatePinnedToCoreWithCaps(..., kPsramTaskStackCaps), paired strictly with
 // vTaskDeleteWithCaps(). Neither task performs flash/NVS writes or cache-disabled code.
+// PR #7: Run both Gemini tasks at priority 3 (below AudioService's unpinned audio_output at
+// priority 4) so speaker I2S output can always preempt JSON/base64/TLS work without altering
+// AudioService or XiaoZhi task priorities.
 constexpr std::uint32_t kSessionTaskStackBytes = 12288;
 constexpr std::uint32_t kDownlinkTaskStackBytes = 8192;
-constexpr UBaseType_t kSessionTaskPriority = 4;
-constexpr UBaseType_t kDownlinkTaskPriority = 4;
+constexpr UBaseType_t kSessionTaskPriority = 3;
+constexpr UBaseType_t kDownlinkTaskPriority = 3;
 constexpr BaseType_t kNetworkTaskCore = 0;  // Keep network/JSON off Core 1 (AFE/Opus audio).
 constexpr UBaseType_t kPsramTaskStackCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 
@@ -249,6 +256,7 @@ AIServiceResult GeminiLiveProvider::disconnect() {
     if (!initialized_.load()) {
         return AIServiceResult::NotInitialized;
     }
+    user_stop_requested_.store(true);
     requestSessionStop(false);
     setState(AIServiceState::Disconnected);
     return AIServiceResult::Ok;
@@ -301,6 +309,11 @@ AIServiceResult GeminiLiveProvider::startListening() {
     }
 
     stop_requested_.store(false);
+    user_stop_requested_.store(false);
+    setup_completed_.store(false);
+    alert_shown_this_session_.store(false);
+    listening_started_ms_.store(0);
+    setState(AIServiceState::Connecting);
     session_running_.store(true);
     xEventGroupClearBits(session_events_, kEventSetupComplete | kEventWsDisconnected |
                                               kEventGoAway | kEventStopRequested |
@@ -342,6 +355,8 @@ AIServiceResult GeminiLiveProvider::startListening() {
             kSessionTaskStackBytes, sizeof(StaticTask_t), true, fail_mem);
         delete args;
         session_running_.store(false);
+        setState(WifiManager::GetInstance().IsConnected() ? AIServiceState::Connected
+                                                          : AIServiceState::Disconnected);
         ESP_LOGE(TAG,
                  "Failed to create gemini_live task (sid=%lu, ret=%d, args_ok=%d, "
                  "req_stack=%uB, caps=0x%x, tcb_need=%uB, cause=%s, "
@@ -371,6 +386,7 @@ AIServiceResult GeminiLiveProvider::stopListening() {
     if (!session_running_.load()) {
         return AIServiceResult::InvalidState;
     }
+    user_stop_requested_.store(true);
     requestSessionStop(false);
     return AIServiceResult::Ok;
 }
@@ -397,28 +413,19 @@ AIServiceResult GeminiLiveProvider::sendAudio(const AudioFrame& frame) {
 }
 
 AIServiceResult GeminiLiveProvider::sendText(const std::string& text) {
+    (void)text;
     if (!initialized_.load()) {
         return AIServiceResult::NotInitialized;
     }
-    if (lifecycle_gate_.IsShutdownFaulted() || !session_running_.load()) {
-        return AIServiceResult::InvalidState;
+    // PR7-R4 (Option A): Text-turn admission is deferred out of Phase C1 (voice-only),
+    // matching XiaoZhiProvider::sendText(). AdmitC1ClientTextTurn() returns false without
+    // allocating or publishing any generation in tracker or pipeline.
+    auto pipe = activePipeline();
+    if (!AdmitC1ClientTextTurn(cancellation_tracker_, pipe.get(), tracker_mutex_)) {
+        ESP_LOGW(TAG, "GeminiLiveProvider::sendText() is not enabled in Phase C1 (voice-only)");
+        return AIServiceResult::Unsupported;
     }
-    if (text.empty()) {
-        return AIServiceResult::InvalidArgument;
-    }
-
-    // R4-01: Allocate explicit client generation ID before sending a text turn.
-    {
-        std::lock_guard<std::mutex> lock(tracker_mutex_);
-        cancellation_tracker_.BeginClientGeneration();
-    }
-
-    const std::string payload = BuildGeminiClientTextTurnJson(text);
-    std::lock_guard<std::mutex> lock(ws_mutex_);
-    if (!websocket_ || !websocket_->IsConnected()) {
-        return AIServiceResult::InvalidState;
-    }
-    return websocket_->Send(payload) ? AIServiceResult::Ok : AIServiceResult::InvalidState;
+    return AIServiceResult::Unsupported;
 }
 
 AIServiceResult GeminiLiveProvider::abortConversation() {
@@ -477,7 +484,7 @@ AIServiceCapabilities GeminiLiveProvider::capabilities() const {
     AIServiceCapabilities caps;
     caps.audio_input = true;
     caps.audio_output = true;
-    caps.text_input = true;
+    caps.text_input = false;  // Deferred out of Phase C1 (voice-only).
     caps.text_output = true;
     caps.interruption = true;
     caps.streaming = true;
@@ -490,12 +497,38 @@ AIServiceCapabilities GeminiLiveProvider::capabilities() const {
 void GeminiLiveProvider::handleExternalAction(ExternalAppAction action) {
     switch (action) {
         case ExternalAppAction::kToggleChat: {
-            if (!session_running_.load()) {
-                startListening();
-            } else if (app_ != nullptr && app_->GetDeviceState() == kDeviceStateSpeaking) {
-                abortConversation();
-            } else {
-                stopListening();
+            const auto svc_state = state_.load();
+            const auto dev_state = app_ != nullptr ? app_->GetDeviceState() : kDeviceStateIdle;
+            ToggleChatPhase phase = ToggleChatPhase::kIdle;
+            if (dev_state == kDeviceStateSpeaking || svc_state == AIServiceState::Speaking) {
+                phase = ToggleChatPhase::kSpeaking;
+            } else if (svc_state == AIServiceState::Connecting ||
+                       dev_state == kDeviceStateConnecting) {
+                phase = ToggleChatPhase::kConnecting;
+            } else if (svc_state == AIServiceState::Listening ||
+                       dev_state == kDeviceStateListening) {
+                phase = ToggleChatPhase::kListening;
+            }
+            const auto decision = EvaluateToggleChatAction(
+                session_running_.load(), phase, EspNowMs(), listening_started_ms_.load(),
+                kListeningStopGraceMs);
+            switch (decision) {
+                case ToggleChatDecision::kStartSession:
+                    startListening();
+                    break;
+                case ToggleChatDecision::kIgnoreWhileConnecting:
+                    ESP_LOGI(TAG, "Ignoring touch toggle while Gemini Live is connecting");
+                    break;
+                case ToggleChatDecision::kAbortSpeaking:
+                    abortConversation();
+                    break;
+                case ToggleChatDecision::kIgnoreDuringListeningGrace:
+                    ESP_LOGI(TAG, "Ignoring touch toggle during %u ms listening grace window",
+                             static_cast<unsigned>(kListeningStopGraceMs));
+                    break;
+                case ToggleChatDecision::kStopSession:
+                    stopListening();
+                    break;
             }
             break;
         }
@@ -576,6 +609,40 @@ void GeminiLiveProvider::scheduleDeviceState(DeviceState target_state) {
     });
 }
 
+void GeminiLiveProvider::scheduleDeviceStateWithCaption(DeviceState target_state,
+                                                        const std::string& system_caption) {
+    if (app_ == nullptr) {
+        return;
+    }
+    auto* const app = app_;
+    app_->Schedule([app, target_state, system_caption]() {
+        const auto cur = app->GetDeviceState();
+        if (cur != target_state) {
+            if ((cur == kDeviceStateStarting || cur == kDeviceStateWifiConfiguring) &&
+                target_state != kDeviceStateWifiConfiguring) {
+                app->SetDeviceState(kDeviceStateActivating);
+                app->SetDeviceState(kDeviceStateIdle);
+            }
+            app->SetDeviceState(target_state);
+        }
+        if (system_caption.empty()) {
+            return;
+        }
+        // PR #7: Application::Run() processes MAIN_EVENT_STATE_CHANGED before MAIN_EVENT_SCHEDULE,
+        // so nesting the system caption in a second Schedule() guarantees it renders strictly AFTER
+        // HandleStateChangedEvent() clears system chat messages, without modifying application.cc.
+        app->Schedule([app, target_state, system_caption]() {
+            if (app->GetDeviceState() != target_state) {
+                return;
+            }
+            auto* display = Board::GetInstance().GetDisplay();
+            if (display != nullptr) {
+                display->SetChatMessage("system", system_caption.c_str());
+            }
+        });
+    });
+}
+
 void GeminiLiveProvider::scheduleDisplayMessage(const char* role, const std::string& text) {
     if (app_ == nullptr || text.empty()) {
         return;
@@ -590,6 +657,7 @@ void GeminiLiveProvider::scheduleDisplayMessage(const char* role, const std::str
 
 void GeminiLiveProvider::scheduleAlert(const char* status, const std::string& message,
                                        const char* emotion) {
+    alert_shown_this_session_.store(true);
     if (app_ == nullptr) {
         return;
     }
@@ -739,14 +807,25 @@ void GeminiLiveProvider::processRawServerFrame(
         return;
     }
 
+    const std::int64_t parse_start_us = esp_timer_get_time();
     GeminiServerEvent event;
-    if (!ParseGeminiServerMessage(payload, event)) {
+    const bool parsed = ParseGeminiServerMessage(payload, event);
+    const std::int64_t parse_elapsed_us = esp_timer_get_time() - parse_start_us;
+    if (parse_elapsed_us > 0) {
+        const auto elapsed_u32 = static_cast<std::uint32_t>(parse_elapsed_us);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (elapsed_u32 > metrics_.downlink_parse_max_us) {
+            metrics_.downlink_parse_max_us = elapsed_u32;
+        }
+    }
+    if (!parsed) {
         ESP_LOGW(TAG, "Failed to parse Gemini WS JSON frame (len=%u)", static_cast<unsigned>(len));
         return;
     }
 
     if (event.has_setup_complete) {
         ESP_LOGI(TAG, "Gemini Live setupComplete received");
+        setup_completed_.store(true);
         xEventGroupSetBits(session_events_, kEventSetupComplete);
     }
 
@@ -809,14 +888,18 @@ void GeminiLiveProvider::processRawServerFrame(
         scheduleDisplayMessage("assistant", event.output_transcript);
     }
 
-    // R4-01 + Claude R4 + PR5-05: Voice generation opens on ANY serverContent.modelTurn,
-    // even when that event contains no audio chunks yet.
+    // R4-01 + Claude R4 + PR5-05 + PR7-R2-01: Voice generation opens on ANY serverContent.modelTurn,
+    // even when that event contains no audio chunks yet. Notify the pipeline immediately on accepted
+    // modelTurn (never when suppressed) so an older generation's completion cannot end Speaking early.
     if (event.has_model_turn) {
         std::uint32_t gen_id = 0;
         bool accept_audio = false;
         {
             std::lock_guard<std::mutex> lock(tracker_mutex_);
             accept_audio = cancellation_tracker_.OnServerModelTurn(EspNowMs(), gen_id);
+        }
+        if (accept_audio && pipe) {
+            pipe->MarkGenerationOpened(gen_id);
         }
 
         if (!event.audio_chunks.empty() && pipe) {
@@ -873,7 +956,7 @@ void GeminiLiveProvider::processRawServerFrame(
             term = cancellation_tracker_.OnServerTerminalEvent(TerminalEventKind::kTurnComplete);
         }
         if (pipe && !term.ignored_stale) {
-            pipe->SetTurnCompletePending(true);
+            pipe->SetTurnCompletePending(true, term.generation_id);
         }
         std::lock_guard<std::mutex> lock(mutex_);
         ++metrics_.turns_completed;
@@ -986,16 +1069,18 @@ void GeminiLiveProvider::runDownlinkTask(std::uint32_t session_id) {
             vTaskDelay(pdMS_TO_TICKS(kSinkRetrySliceMs));
         }
 
-        // C3-01: Transition Speaking -> Listening ONLY when turnComplete received AND
-        // inbox empty AND decoded buffer empty AND AudioService idle.
-        if (pipe->IsReplyPlaybackFinished(audio.IsPlaybackIdle())) {
-            pipe->SetTurnCompletePending(false);
-            pending_seq = 0;
-            if (state_.load() == AIServiceState::Speaking) {
-                scheduleDeviceState(kDeviceStateListening);
-                setState(AIServiceState::Listening);
-            }
-        }
+        // C3-01 / PR7-R3-01: Atomically check, consume turn completion, and transition
+        // Speaking -> Listening under tracker_mutex_ so no concurrent generation-open can
+        // interleave between check, clear, and state transition.
+        TryConsumeReplyPlaybackFinished(
+            *pipe, tracker_mutex_, audio.IsPlaybackIdle(),
+            [this, &pending_seq](std::uint32_t /*consumed_gen*/) {
+                pending_seq = 0;
+                if (state_.load() == AIServiceState::Speaking) {
+                    scheduleDeviceState(kDeviceStateListening);
+                    setState(AIServiceState::Listening);
+                }
+            });
 
         const UBaseType_t hwm_words = uxTaskGetStackHighWaterMark(nullptr);
         downlink_stack_hwm_bytes_.store(
@@ -1038,9 +1123,10 @@ void GeminiLiveProvider::logResourceTelemetry(const char* phase, std::uint32_t s
     ESP_LOGI(TAG,
              "[%s] sid=%lu heap_int=%u(min=%u,largest=%u) psram=%u(largest=%u) "
              "stack_live=%uB stack_dl=%uB "
-             "up=%lu(mute=%lu,fail=%lu) dn_rx=%lu(sub=%lu,sup=%lu,cnd=%lu,badfmt=%lu) "
+             "up=%lu(mute=%lu,fail=%lu,tx_max=%lums) "
+             "dn_rx=%lu(sub=%lu,sup=%lu,cnd=%lu,badfmt=%lu,dec_max=%luus) "
              "inbox_pk=%uB(maxf=%uB,ovf=%lu,w=%lu/%lums,drop=%lu) "
-             "dec_pk=%uB(retry=%lu,stall=%lu,loss=%lu,sinkf=%lu) "
+             "dec_pk=%uB(retry=%lu,stall=%lu,loss=%lu,sinkf=%lu,prebuf=%lu/%luto) "
              "cap_drop=%lu turns=%lu barge=%lu",
              phase, static_cast<unsigned long>(session_id),
              static_cast<unsigned>(mem.free_internal),
@@ -1053,11 +1139,13 @@ void GeminiLiveProvider::logResourceTelemetry(const char* phase, std::uint32_t s
              static_cast<unsigned long>(m.uplink_frames_sent),
              static_cast<unsigned long>(m.uplink_frames_muted_half_duplex),
              static_cast<unsigned long>(m.uplink_send_failures),
+             static_cast<unsigned long>(m.uplink_send_max_ms),
              static_cast<unsigned long>(m.downlink_chunks_received),
              static_cast<unsigned long>(pt.frames_split_submitted),
              static_cast<unsigned long>(m.downlink_chunks_suppressed),
              static_cast<unsigned long>(pt.cancelled_frames_dropped),
              static_cast<unsigned long>(m.downlink_format_mismatches),
+             static_cast<unsigned long>(m.downlink_parse_max_us),
              static_cast<unsigned>(pt.inbox_peak_bytes),
              static_cast<unsigned>(pt.inbox_max_frame_bytes),
              static_cast<unsigned long>(pt.inbox_oversized_rejections),
@@ -1069,6 +1157,8 @@ void GeminiLiveProvider::logResourceTelemetry(const char* phase, std::uint32_t s
              static_cast<unsigned long>(pt.stalled_failures),
              static_cast<unsigned long>(pt.stream_loss_failures),
              static_cast<unsigned long>(pt.sink_failures),
+             static_cast<unsigned long>(pt.prebuffer_releases),
+             static_cast<unsigned long>(pt.prebuffer_timeout_releases),
              static_cast<unsigned long>(cap_drops),
              static_cast<unsigned long>(m.turns_completed),
              static_cast<unsigned long>(m.barge_in_count));
@@ -1090,6 +1180,8 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
 
     std::uint32_t lease_id = 0;
     TaskHandle_t downlink_handle = nullptr;
+    bool downlink_started = false;
+    bool capture_start_failed = false;
     EphemeralTokenGrant grant;
     auto& board = Board::GetInstance();
     auto& audio = app_->GetAudioService();
@@ -1110,12 +1202,20 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
     downlink_stack_hwm_bytes_.store(0);
 
     auto cleanup = [&]() {
+        // Snapshot exit bits & stream failure BEFORE our own local stop/ws->Close() runs
+        // so we classify remote disconnect vs intentional user stop accurately.
+        const EventBits_t end_bits = xEventGroupGetBits(session_events_);
+        auto pipe_snapshot = activePipeline();
+        const bool had_stream_failure = ((end_bits & kEventStreamFailure) != 0) ||
+                                        (pipe_snapshot && pipe_snapshot->HasStreamFailure());
+
         // Claude §3.3 deterministic shutdown order:
         // 1. Signal stop and wake all pipeline waits FIRST so OnData exits immediately
         //    and EspSsl::Disconnect() never stalls.
         stop_requested_.store(true);
-        if (auto pipe = activePipeline()) {
-            pipe->RequestStop();
+        listening_started_ms_.store(0);
+        if (pipe_snapshot) {
+            pipe_snapshot->RequestStop();
         }
 
         // 2. Stop microphone capture.
@@ -1191,8 +1291,28 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
 
         active_lease_id_.store(0);
         active_session_id_.store(0);
+
+        const bool wifi_connected = WifiManager::GetInstance().IsConnected();
+        SessionEndInput end_input;
+        end_input.user_stop_requested = user_stop_requested_.load();
+        end_input.wifi_connected = wifi_connected;
+        end_input.setup_completed = setup_completed_.load();
+        end_input.capture_start_failed = capture_start_failed;
+        end_input.ws_disconnected = (end_bits & kEventWsDisconnected) != 0;
+        end_input.go_away = (end_bits & kEventGoAway) != 0;
+        end_input.stream_failure = had_stream_failure;
+        end_input.downlink_exited_unexpectedly =
+            downlink_started && ((end_bits & kEventDownlinkExited) != 0) &&
+            !end_input.user_stop_requested;
+        end_input.alert_already_shown = alert_shown_this_session_.load();
+        const SessionEndClassification end_info = ClassifySessionEndReason(end_input);
+
+        ESP_LOGI(TAG, "Session ending (sid=%lu, phase=%s, cause=%s, bits=0x%lx)",
+                 static_cast<unsigned long>(session_id), end_info.phase, end_info.cause,
+                 static_cast<unsigned long>(end_bits));
         logResourceTelemetry("session_end", session_id, final_metrics);
 
+        pipe_snapshot.reset();
         std::shared_ptr<GeminiDownlinkPipeline> old_pipe;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -1203,14 +1323,17 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
             old_pipe.reset();
         }
 
-        scheduleDeviceState(kDeviceStateIdle);
-        setState(WifiManager::GetInstance().IsConnected() ? AIServiceState::Connected
-                                                          : AIServiceState::Disconnected);
+        if (end_info.user_notice != nullptr) {
+            scheduleDeviceStateWithCaption(kDeviceStateIdle, end_info.user_notice);
+        } else {
+            scheduleDeviceState(kDeviceStateIdle);
+        }
+        setState(wifi_connected ? AIServiceState::Connected : AIServiceState::Disconnected);
         session_running_.store(false);
     };
 
     setState(AIServiceState::Connecting);
-    scheduleDeviceState(kDeviceStateConnecting);
+    scheduleDeviceStateWithCaption(kDeviceStateConnecting, "Connecting...");
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
     // 1. F6: Wait for SNTP clock sync with 1 retry; fail cleanly if clock is still invalid.
@@ -1232,9 +1355,13 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
         return;
     }
 
-    // 2. PR5-01 / R2-02 / C3-03: Upfront PSRAM admission headroom check (1,536 KiB) + probe.
+    // 2. PR5-01 / R2-02 / C3-03 / PR #7: Upfront PSRAM admission headroom check (1,536 KiB) +
+    //    turn-start jitter prebuffer (4 x 60 ms = 240 ms, 300 ms max hold cap).
+    PipelineConfig pipe_cfg;
+    pipe_cfg.prebuffer_frames = kDefaultPlaybackPrebufferFrames;
+    pipe_cfg.prebuffer_max_wait_ms = kDefaultPrebufferMaxWaitMs;
     auto new_pipe = std::make_shared<GeminiDownlinkPipeline>(
-        PipelineConfig{}, EspNowMs, EspSleepMs, PsramAlloc, PsramFree, PsramFreeBytes);
+        pipe_cfg, EspNowMs, EspSleepMs, PsramAlloc, PsramFree, PsramFreeBytes);
     if (!new_pipe->InitializeSessionPool()) {
         const MemoryDiagnostics oom_mem = CaptureMemoryDiagnostics();
         const std::string oom_reason = new_pipe->HasStreamFailure()
@@ -1355,6 +1482,7 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
         cleanup();
         return;
     }
+    downlink_started = true;
 
     // 6. Open direct WSS/TLS connection to pinned Gemini Live endpoint (F4 / R2-02).
     auto* network = board.GetNetwork();
@@ -1392,7 +1520,9 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
         ESP_LOGE(TAG, "Gemini WebSocket error: %s", err.ToString().c_str());
     });
     ws->OnDisconnected([this]() {
-        ESP_LOGI(TAG, "Gemini WebSocket disconnected");
+        ESP_LOGI(TAG, "Gemini WebSocket disconnected (phase=%s, local_stop=%d)",
+                 setup_completed_.load() ? "post-setup" : "pre-setup",
+                 stop_requested_.load() ? 1 : 0);
         xEventGroupSetBits(session_events_, kEventWsDisconnected);
     });
 
@@ -1452,6 +1582,9 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
         } else if ((setup_bits & kEventDownlinkExited) && !stop_requested_.load()) {
             emitError("Audio playback task stopped");
             scheduleAlert("Gemini Live", "Audio playback task stopped", "warning");
+        } else if ((setup_bits & kEventWsDisconnected) && !stop_requested_.load()) {
+            emitError("Disconnected during setup");
+            scheduleAlert("Gemini Live", "Disconnected during setup", "cloud_off");
         } else if (!stop_requested_.load()) {
             emitError("Gemini setup timeout");
             scheduleAlert("Gemini Live", "Setup timed out", "warning");
@@ -1460,15 +1593,21 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
         return;
     }
 
+    // PR7-02: Server protocol setupComplete is distinct from local microphone capture startup.
+    setup_completed_.store(true);
+
     // 8. Start microphone AEC capture turn and enter Listening state.
     if (!audio.StartExternalCapture(lease_id, session_id, capture_turn_id_.load())) {
+        capture_start_failed = true;
         ESP_LOGE(TAG, "Failed to start external microphone capture");
         emitError("Microphone capture failed");
+        scheduleAlert("Gemini Live", "Microphone capture failed", "warning");
         cleanup();
         return;
     }
+    listening_started_ms_.store(EspNowMs());
     capture_enabled_.store(true);
-    scheduleDeviceState(kDeviceStateListening);
+    scheduleDeviceStateWithCaption(kDeviceStateListening, "Listening...");
     setState(AIServiceState::Listening);
 
     {
@@ -1518,6 +1657,7 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
                 } else {
                     BuildGeminiRealtimeAudioJson(frame.pcm.data(), frame.pcm.size(),
                                                  frame.sample_rate_hz, uplink_json);
+                    const std::int64_t send_start_us = esp_timer_get_time();
                     bool sent = false;
                     {
                         std::lock_guard<std::mutex> lock(ws_mutex_);
@@ -1525,7 +1665,14 @@ void GeminiLiveProvider::runSessionTask(std::uint32_t session_id) {
                             sent = websocket_->Send(uplink_json);
                         }
                     }
+                    const std::int64_t send_elapsed_ms = (esp_timer_get_time() - send_start_us) / 1000;
                     std::lock_guard<std::mutex> lock(mutex_);
+                    if (send_elapsed_ms > 0) {
+                        const auto ms_u32 = static_cast<std::uint32_t>(send_elapsed_ms);
+                        if (ms_u32 > metrics_.uplink_send_max_ms) {
+                            metrics_.uplink_send_max_ms = ms_u32;
+                        }
+                    }
                     if (sent) {
                         ++metrics_.uplink_frames_sent;
                     } else {
