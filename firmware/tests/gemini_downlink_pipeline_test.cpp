@@ -1277,6 +1277,246 @@ int main() {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // 18. PR #7: Turn-start jitter prebuffer, deterministic touch-to-wake
+    //     (EvaluateToggleChatAction), and explicit session-end classification
+    // ------------------------------------------------------------------------
+    {
+        // 18a. Turn-start prebuffer holds frames 1-3, releases on frame 4, passes frame 5
+        //      immediately, and re-arms cleanly on generation 2.
+        {
+            std::uint64_t fake_ms = 1000;
+            PipelineConfig cfg;
+            cfg.prebuffer_frames = kDefaultPlaybackPrebufferFrames;  // 4 x 60 ms = 240 ms
+            cfg.prebuffer_max_wait_ms = kDefaultPrebufferMaxWaitMs;  // 300 ms
+            GeminiDownlinkPipeline pipe(cfg, [&]() { return fake_ms; },
+                                        [&](std::uint32_t ms) { fake_ms += ms; });
+            check(pipe.InitializeSessionPool(), "PR7-18a: init pool");
+
+            const std::vector<std::int16_t> frame_60ms(1440, 123);  // 60 ms @ 24 kHz
+            std::vector<std::uint32_t> submitted_gens;
+            auto accept_sink = [&](DecodedPcmFrame& f) {
+                submitted_gens.push_back(f.generation_id);
+                return SinkWriteResult::kAccepted;
+            };
+
+            // Frames 1..3 held while below prebuffer_frames (4) and below 300 ms timeout.
+            for (int i = 0; i < 3; ++i) {
+                check(pipe.PushDecodedFramesWait(1, 24000, frame_60ms),
+                      "PR7-18a: push gen=1 prebuffer frame");
+                fake_ms += 40;
+                check(pipe.DrainDecodedToSink(accept_sink, false),
+                      "PR7-18a: drain returns true while holding prebuffer");
+                check(submitted_gens.empty(),
+                      "PR7-18a: 0 frames submitted before prebuffer threshold reached");
+            }
+
+            // Frame 4 hits threshold -> releases immediately and drains all 4.
+            check(pipe.PushDecodedFramesWait(1, 24000, frame_60ms),
+                  "PR7-18a: push 4th frame triggers prebuffer release");
+            check(pipe.DrainDecodedToSink(accept_sink, true),
+                  "PR7-18a: drain_all submits all 4 buffered frames");
+            check(submitted_gens.size() == 4 && pipe.Telemetry().prebuffer_releases == 1 &&
+                      pipe.Telemetry().prebuffer_timeout_releases == 0,
+                  "PR7-18a: 4 frames submitted with 1 normal release and 0 timeout releases");
+
+            // Frame 5 of the SAME generation submits immediately without re-arming prebuffer.
+            check(pipe.PushDecodedFramesWait(1, 24000, frame_60ms), "PR7-18a: push 5th frame");
+            check(pipe.DrainDecodedToSink(accept_sink, false), "PR7-18a: drain 5th frame");
+            check(submitted_gens.size() == 5 && pipe.Telemetry().prebuffer_releases == 1,
+                  "PR7-18a: subsequent frames in released generation bypass prebuffer");
+
+            // Generation 2 re-arms prebuffer cleanly.
+            check(pipe.PushDecodedFramesWait(2, 24000, frame_60ms), "PR7-18a: push gen=2 frame 1");
+            check(pipe.DrainDecodedToSink(accept_sink, false), "PR7-18a: hold gen=2 frame 1");
+            check(submitted_gens.size() == 5,
+                  "PR7-18a: new generation 2 re-arms prebuffer hold cleanly");
+        }
+
+        // 18b. Short reply (< 4 frames) flushes immediately on turnComplete with 0 timeout.
+        {
+            std::uint64_t fake_ms = 500;
+            PipelineConfig cfg;
+            cfg.prebuffer_frames = 4;
+            cfg.prebuffer_max_wait_ms = 300;
+            GeminiDownlinkPipeline pipe(cfg, [&]() { return fake_ms; },
+                                        [&](std::uint32_t ms) { fake_ms += ms; });
+            check(pipe.InitializeSessionPool(), "PR7-18b: init pool");
+
+            const std::vector<std::int16_t> frame_60ms(1440, 42);
+            int submitted = 0;
+            auto accept_sink = [&](DecodedPcmFrame&) {
+                ++submitted;
+                return SinkWriteResult::kAccepted;
+            };
+
+            check(pipe.PushDecodedFramesWait(1, 24000, frame_60ms), "PR7-18b: push short frame 1");
+            check(pipe.PushDecodedFramesWait(1, 24000, frame_60ms), "PR7-18b: push short frame 2");
+            check(pipe.DrainDecodedToSink(accept_sink, false) && submitted == 0,
+                  "PR7-18b: short reply held before turnComplete");
+
+            pipe.SetTurnCompletePending(true);
+            check(pipe.DrainDecodedToSink(accept_sink, true) && submitted == 2,
+                  "PR7-18b: turnComplete releases short reply immediately");
+            check(pipe.Telemetry().prebuffer_releases == 1 &&
+                      pipe.Telemetry().prebuffer_timeout_releases == 0 && fake_ms == 500,
+                  "PR7-18b: short reply released with 0 ms wait and 0 timeout releases");
+        }
+
+        // 18c. Max-wait timeout (300 ms) releases sparse audio even when clock starts at t=0.
+        {
+            std::uint64_t fake_ms = 0;  // Explicit t=0 edge case.
+            PipelineConfig cfg;
+            cfg.prebuffer_frames = 4;
+            cfg.prebuffer_max_wait_ms = 300;
+            GeminiDownlinkPipeline pipe(cfg, [&]() { return fake_ms; },
+                                        [&](std::uint32_t ms) { fake_ms += ms; });
+            check(pipe.InitializeSessionPool(), "PR7-18c: init pool");
+
+            const std::vector<std::int16_t> frame_60ms(1440, 7);
+            int submitted = 0;
+            auto accept_sink = [&](DecodedPcmFrame&) {
+                ++submitted;
+                return SinkWriteResult::kAccepted;
+            };
+
+            check(pipe.PushDecodedFramesWait(1, 24000, frame_60ms), "PR7-18c: push 1 frame at t=0");
+            check(pipe.DrainDecodedToSink(accept_sink, false) && submitted == 0,
+                  "PR7-18c: held at t=0");
+            fake_ms = 299;
+            check(pipe.DrainDecodedToSink(accept_sink, false) && submitted == 0,
+                  "PR7-18c: still held at t=299 ms");
+            fake_ms = 300;
+            check(pipe.DrainDecodedToSink(accept_sink, true) && submitted == 1,
+                  "PR7-18c: released at t=300 ms timeout");
+            check(pipe.Telemetry().prebuffer_releases == 1 &&
+                      pipe.Telemetry().prebuffer_timeout_releases == 1,
+                  "PR7-18c: timeout release increments prebuffer_timeout_releases");
+        }
+
+        // 18d. Barge-in FlushGeneration resets prebuffer cleanly; tiny capacity never deadlocks.
+        {
+            std::uint64_t fake_ms = 2000;
+            PipelineConfig cfg;
+            cfg.prebuffer_frames = 4;
+            cfg.prebuffer_max_wait_ms = 300;
+            cfg.max_decoded_bytes = 2880 * 2;  // Only holds 2 x 60 ms frames (< prebuffer_frames).
+            GeminiDownlinkPipeline pipe(cfg, [&]() { return fake_ms; },
+                                        [&](std::uint32_t ms) { fake_ms += ms; });
+            check(pipe.InitializeSessionPool(), "PR7-18d: init small-cap pool");
+
+            const std::vector<std::int16_t> frame_60ms(1440, 99);
+            int submitted = 0;
+            auto accept_sink = [&](DecodedPcmFrame&) {
+                ++submitted;
+                return SinkWriteResult::kAccepted;
+            };
+
+            // Push 3 frames into a 2-frame buffer using drain_sink: near_capacity MUST release
+            // prebuffer instead of deadlocking PushDecodedFramesWait.
+            const std::vector<std::int16_t> three_frames(1440 * 3, 99);
+            check(pipe.PushDecodedFramesWait(1, 24000, three_frames, accept_sink),
+                  "PR7-18d: PushDecodedFramesWait never deadlocks when max_decoded_bytes < prebuffer");
+            check(submitted >= 1 && pipe.Telemetry().prebuffer_releases == 1,
+                  "PR7-18d: near_capacity released prebuffer cleanly");
+
+            // FlushGeneration(1) clears prebuffer state; generation 2 holds again until ready.
+            pipe.FlushGeneration(1);
+            int gen2_submitted = 0;
+            auto gen2_sink = [&](DecodedPcmFrame& f) {
+                if (f.generation_id == 2) ++gen2_submitted;
+                return SinkWriteResult::kAccepted;
+            };
+            check(pipe.PushDecodedFramesWait(2, 24000, frame_60ms), "PR7-18d: push gen=2 frame 1");
+            check(pipe.DrainDecodedToSink(gen2_sink, false) && gen2_submitted == 0,
+                  "PR7-18d: gen=2 held cleanly after FlushGeneration(1)");
+        }
+
+        // 18e. EvaluateToggleChatAction: deterministic touch-to-wake across all 5 outcomes.
+        {
+            check(EvaluateToggleChatAction(false, ToggleChatPhase::kIdle, 5000, 0) ==
+                      ToggleChatDecision::kStartSession,
+                  "PR7-18e: idle & not running -> kStartSession");
+            check(EvaluateToggleChatAction(true, ToggleChatPhase::kConnecting, 5000, 0) ==
+                      ToggleChatDecision::kIgnoreWhileConnecting,
+                  "PR7-18e: tap during Connecting -> ignored (never cancels handshake)");
+            check(EvaluateToggleChatAction(true, ToggleChatPhase::kIdle, 5000, 0) ==
+                      ToggleChatDecision::kIgnoreWhileConnecting,
+                  "PR7-18e: tap in 1 ms race window (running && idle) -> ignored");
+            check(EvaluateToggleChatAction(true, ToggleChatPhase::kSpeaking, 5000, 4800) ==
+                      ToggleChatDecision::kAbortSpeaking,
+                  "PR7-18e: tap during Speaking -> kAbortSpeaking (even inside grace window)");
+            check(EvaluateToggleChatAction(true, ToggleChatPhase::kListening, 6199, 5000, 1200) ==
+                      ToggleChatDecision::kIgnoreDuringListeningGrace,
+                  "PR7-18e: tap at 1199 ms after Listening start -> ignored (grace window)");
+            check(EvaluateToggleChatAction(true, ToggleChatPhase::kListening, 6200, 5000, 1200) ==
+                      ToggleChatDecision::kStopSession,
+                  "PR7-18e: tap at 1200 ms after Listening start -> kStopSession");
+            check(EvaluateToggleChatAction(true, ToggleChatPhase::kListening, 5500, 0, 1200) ==
+                      ToggleChatDecision::kStopSession,
+                  "PR7-18e: zero listening_started_ms falls through cleanly to kStopSession");
+        }
+
+        // 18f. ClassifySessionEndReason: phase/cause diagnostics & plain-ASCII UI notices.
+        {
+            auto is_plain_ascii = [](const char* s) {
+                if (s == nullptr) return true;
+                for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+                    if (*p < 0x20 || *p > 0x7E) return false;
+                }
+                return true;
+            };
+
+            SessionEndInput user_stop;
+            user_stop.user_stop_requested = true;
+            user_stop.setup_completed = true;
+            user_stop.ws_disconnected = true;
+            auto res = ClassifySessionEndReason(user_stop);
+            check(std::string(res.phase) == "post-setup" && std::string(res.cause) == "user_stop" &&
+                      res.user_notice == nullptr,
+                  "PR7-18f: intentional user stop returns cleanly with no error notice");
+
+            SessionEndInput remote_drop;
+            remote_drop.setup_completed = true;
+            remote_drop.ws_disconnected = true;
+            res = ClassifySessionEndReason(remote_drop);
+            check(std::string(res.phase) == "post-setup" &&
+                      std::string(res.cause) == "remote_ws_disconnect" &&
+                      res.user_notice != nullptr && is_plain_ascii(res.user_notice),
+                  "PR7-18f: unexpected post-setup WS drop surfaces plain-ASCII retry notice");
+
+            SessionEndInput go_away;
+            go_away.setup_completed = true;
+            go_away.go_away = true;
+            res = ClassifySessionEndReason(go_away);
+            check(std::string(res.phase) == "post-setup" && std::string(res.cause) == "go_away" &&
+                      res.user_notice != nullptr && is_plain_ascii(res.user_notice),
+                  "PR7-18f: server goAway surfaces plain-ASCII session-ended notice");
+
+            SessionEndInput wifi_drop;
+            wifi_drop.setup_completed = true;
+            wifi_drop.wifi_connected = false;
+            res = ClassifySessionEndReason(wifi_drop);
+            check(std::string(res.cause) == "wifi_disconnected" && res.user_notice != nullptr &&
+                      is_plain_ascii(res.user_notice),
+                  "PR7-18f: Wi-Fi loss surfaces plain-ASCII disconnect notice");
+
+            SessionEndInput pre_setup_fail;
+            pre_setup_fail.setup_completed = false;
+            res = ClassifySessionEndReason(pre_setup_fail);
+            check(std::string(res.phase) == "pre-setup" &&
+                      std::string(res.cause) == "setup_failed" && res.user_notice != nullptr &&
+                      is_plain_ascii(res.user_notice),
+                  "PR7-18f: pre-setup failure without alert surfaces plain-ASCII notice");
+
+            SessionEndInput alerted_fail = remote_drop;
+            alerted_fail.alert_already_shown = true;
+            res = ClassifySessionEndReason(alerted_fail);
+            check(res.user_notice == nullptr,
+                  "PR7-18f: alert_already_shown suppresses duplicate idle caption");
+        }
+    }
+
     std::cout << (failures == 0 ? "All Gemini downlink pipeline tests passed.\n"
                                 : "Gemini downlink pipeline tests failed.\n");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

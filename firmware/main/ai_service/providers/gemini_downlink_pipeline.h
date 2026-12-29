@@ -38,6 +38,11 @@ constexpr std::uint32_t kDecodedWaitSliceMs = 10;
 constexpr std::uint32_t kSinkRetrySliceMs = 15;
 constexpr std::uint32_t kPlaybackStallTimeoutMs = 2000;
 constexpr std::uint64_t kCancellationSuppressTimeoutMs = 5000;
+// PR #7: Turn-start jitter prebuffer (4 x 60 ms = 240 ms) and max hold cap (300 ms).
+constexpr std::uint32_t kDefaultPlaybackPrebufferFrames = 4;
+constexpr std::uint32_t kDefaultPrebufferMaxWaitMs = 300;
+// PR #7: Grace period after entering Listening before a tap can stop the new session.
+constexpr std::uint32_t kListeningStopGraceMs = 1200;
 
 enum class GenerationState : std::uint8_t {
     kIdle = 0,
@@ -195,6 +200,51 @@ bool WaitAndReapSuspendedCapsTask(const std::function<bool()>& is_suspended_fn,
                                   std::uint32_t poll_ms = 10,
                                   const std::function<std::uint64_t()>& clock_ms_fn = nullptr);
 
+// PR #7: Deterministic touch-to-wake decision helper (host-testable).
+// Prevents retry taps during the 3–4 s cold TLS/setupComplete handshake or immediately after
+// entering Listening from silently cancelling a brand-new Gemini session.
+enum class ToggleChatPhase : std::uint8_t {
+    kIdle = 0,
+    kConnecting = 1,
+    kListening = 2,
+    kSpeaking = 3,
+};
+
+enum class ToggleChatDecision : std::uint8_t {
+    kStartSession = 0,
+    kIgnoreWhileConnecting = 1,
+    kAbortSpeaking = 2,
+    kIgnoreDuringListeningGrace = 3,
+    kStopSession = 4,
+};
+
+ToggleChatDecision EvaluateToggleChatAction(bool session_running, ToggleChatPhase phase,
+                                            std::uint64_t now_ms,
+                                            std::uint64_t listening_started_ms,
+                                            std::uint32_t listening_grace_ms = kListeningStopGraceMs);
+
+// PR #7: Explicit session-end phase and disconnect cause classification (inspired by Backup A
+// phase/reason diagnostics; host-testable). Distinguishes intentional user stop from unexpected
+// server disconnect, goAway, Wi-Fi loss, or stream/downlink failure so UI never drops silently.
+struct SessionEndInput {
+    bool user_stop_requested = false;
+    bool wifi_connected = true;
+    bool setup_completed = false;
+    bool ws_disconnected = false;
+    bool go_away = false;
+    bool stream_failure = false;
+    bool downlink_exited_unexpectedly = false;
+    bool alert_already_shown = false;
+};
+
+struct SessionEndClassification {
+    const char* phase = "pre-setup";
+    const char* cause = "normal";
+    const char* user_notice = nullptr;  // Non-null only when an idle notice should be shown.
+};
+
+SessionEndClassification ClassifySessionEndReason(const SessionEndInput& input);
+
 // Splits a PCM16 mono chunk into sub-frames of at most max_chunk_ms (default 60 ms,
 // always <= AudioService's 120 ms hard cap). Helper retained for unit testing;
 // GeminiDownlinkPipeline::PushDecodedFramesWait slices one frame at a time without
@@ -297,6 +347,8 @@ struct PipelineTelemetry {
     std::uint32_t alloc_failures = 0;
     std::uint32_t stream_loss_failures = 0;
     std::uint32_t sink_failures = 0;
+    std::uint32_t prebuffer_releases = 0;
+    std::uint32_t prebuffer_timeout_releases = 0;
 };
 
 struct PipelineConfig {
@@ -312,6 +364,9 @@ struct PipelineConfig {
     std::uint32_t sink_retry_slice_ms = kSinkRetrySliceMs;
     std::uint32_t playback_stall_timeout_ms = kPlaybackStallTimeoutMs;
     std::uint64_t suppress_timeout_ms = kCancellationSuppressTimeoutMs;
+    // PR #7: Optional turn-start jitter prebuffer (0 disables; GeminiLiveProvider uses 4 = 240 ms).
+    std::uint32_t prebuffer_frames = 0;
+    std::uint32_t prebuffer_max_wait_ms = kDefaultPrebufferMaxWaitMs;
 };
 
 // Bounded PSRAM-backed downlink queue + backpressure coordinator (F3 / R2-01 / C3-01 / C3-02 / R4-02).
@@ -363,7 +418,7 @@ public:
 
     // Drains queued decoded frames into AudioService sink, retrying kWouldBlock every 15 ms.
     // Enforces C3-02/R3-02 2 s stalled-speaker watchdog, PR5-03/R2-04 explicit sink failure
-    // propagation, and Claude §2.1 quiet drop for kDroppedCancelled.
+    // propagation, PR #7 turn-start jitter prebuffer, and Claude §2.1 quiet drop for kDroppedCancelled.
     // Returns false if stopped or a stream/sink/stall failure occurred.
     bool DrainDecodedToSink(const SinkSubmitFn& submit_fn, bool drain_all);
 
@@ -394,6 +449,7 @@ public:
     PipelineTelemetry Telemetry() const;
 
 private:
+    bool ShouldHoldForPrebufferLocked(std::uint32_t front_gen);
     void MarkStreamFailureLocked(const std::string& reason, bool is_stall, bool is_stream_loss,
                                  bool is_sink_failure = false);
 
@@ -421,6 +477,10 @@ private:
 
     std::deque<DecodedPcmFrame> decoded_queue_;
     std::size_t decoded_queue_bytes_ = 0;
+
+    std::uint32_t prebuffer_released_generation_ = 0;
+    std::uint32_t prebuffer_waiting_generation_ = 0;
+    std::uint64_t prebuffer_started_ms_ = 0;
 
     std::uint64_t stall_started_ms_ = 0;
     PipelineTelemetry telemetry_;
