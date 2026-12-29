@@ -77,3 +77,14 @@ The CI build establishes host-test and target-compilation evidence only. It does
 - **Device operations:** this review does not authorize OTA boot-selection changes, flashing, or any other device operation. Those require separate explicit owner approval and the established slot-specific runbook.
 
 No source files, PR branch, CI workflows, merge state, OTA selection, or device state were changed as part of this review.
+
+## 6. Publication record
+
+This review was published to the repository and attached to PR #7 as follows:
+
+- Review document created on `main`: commit `97d395bf2558e9f11a763496614d77c0d93ac490`.
+- Review index updated on `main`: commit `9952250d0141bd88c686aa9f1671936ca31f08`.
+- PR #7 review comment: [GitHub review #6540160728](https://github.com/Ele423/StackChan/pull/7#pullrequestreview-6540160728), submitted against exact head `da592126c53a6e94141187817309276790ac98bd`.
+
+GitHub records this as a **COMMENT** review because the PR author cannot submit a formal approving review on their own pull request. The comment body explicitly records the **APPROVE FOR MERGE AS A SOURCE CHANGE** disposition and the separate C1 device-readiness **WAIT** boundary.
+
