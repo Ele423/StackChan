@@ -80,6 +80,13 @@ struct TerminalDecision {
 //   - Recovers via a bounded 5 s timeout if a terminal event is never received (C3-05).
 //   - Shares the same session-scoped monotonic generation namespace (1, 2, 3, ...) as AudioService's
 //     external turn_id (reset to 0 when ReleaseExternalAudioRoute runs).
+struct ClientGenerationRollback {
+    std::uint32_t generation_id = 0;
+    std::uint32_t prev_active_generation_id = 0;
+    GenerationState prev_state = GenerationState::kIdle;
+    std::uint64_t prev_suppress_started_ms = 0;
+};
+
 class GeminiTurnCancellationTracker {
 public:
     explicit GeminiTurnCancellationTracker(
@@ -88,7 +95,12 @@ public:
     void Reset();
 
     // Allocates a monotonic generation ID before sending an explicit client turn (R4-01).
-    std::uint32_t BeginClientGeneration();
+    // Optionally captures a rollback token in case transport send fails (PR7-R3-02).
+    std::uint32_t BeginClientGeneration(ClientGenerationRollback* out_rollback = nullptr);
+
+    // Rolls back an unconfirmed client generation if Send() failed and no newer transition
+    // superseded it (generation IDs remain monotonic).
+    bool RollbackClientGeneration(const ClientGenerationRollback& rollback);
 
     // Called on incoming serverContent.modelTurn (R4-01 / Claude R4 / PR5-05).
     // Returns true if audio for this modelTurn should be accepted; false if suppressed.
@@ -433,10 +445,14 @@ public:
                generation_id <= cancelled_generation_floor_.load(std::memory_order_acquire);
     }
 
-    // PR7-R2-01: Records that an accepted modelTurn or client turn opened generation_id before
-    // its first decoded audio frame arrives, preventing an older generation's pending completion
-    // from triggering an early Speaking -> Listening transition during that interval.
-    void MarkGenerationOpened(std::uint32_t generation_id);
+    // PR7-R2-01 / PR7-R3-02: Records that an accepted modelTurn or client turn opened
+    // generation_id before its first decoded audio frame arrives. Returns true if
+    // latest_opened_generation_id_ advanced (and optionally outputs its previous value for
+    // rollback on failed client Send()).
+    bool MarkGenerationOpened(std::uint32_t generation_id,
+                              std::uint32_t* out_prev_opened = nullptr);
+    bool RollbackOpenedGeneration(std::uint32_t generation_id,
+                                  std::uint32_t prev_opened_generation_id);
     std::uint32_t LatestOpenedGenerationId() const;
 
     // Marks turnComplete received for generation_id (PR7-01: generation-scoped so an older
@@ -449,6 +465,12 @@ public:
     // C3-01 / PR7-01 / PR7-R2-01: True ONLY when turnComplete covers both the latest opened and
     // latest decoded generation AND inbox empty AND decoded buffer empty AND AudioService idle.
     bool IsReplyPlaybackFinished(bool audio_service_playback_idle) const;
+
+    // PR7-R3-01: Atomically checks IsReplyPlaybackFinished() and clears pending completion
+    // under the pipeline mutex so a concurrently opened generation cannot be lost in a
+    // check-then-clear gap.
+    bool ConsumeReplyPlaybackFinished(bool audio_service_playback_idle,
+                                      std::uint32_t* out_consumed_generation_id = nullptr);
 
     bool HasStreamFailure() const;
     std::string StreamFailureReason() const;
@@ -498,5 +520,23 @@ private:
     std::uint64_t stall_started_ms_ = 0;
     PipelineTelemetry telemetry_;
 };
+
+// PR7-R3-01: Synchronizes atomic completion consumption with the provider's state transition
+// under tracker_mutex so no concurrent client generation can open between check, consume, and
+// Speaking -> Listening transition. Lock order: ws_mutex_ -> tracker_mutex_ -> pipe->mutex_ -> mutex_.
+bool TryConsumeReplyPlaybackFinished(
+    GeminiDownlinkPipeline& pipe, std::mutex& tracker_mutex, bool audio_service_playback_idle,
+    const std::function<void(std::uint32_t)>& on_finished_locked,
+    std::uint32_t* out_consumed_generation_id = nullptr);
+
+// PR7-R3-02: Synchronizes client text-turn generation admission with transport readiness and send
+// outcome. Checks is_connected_fn() BEFORE allocating/publishing a generation; publishes before
+// send_fn() (preserving publication-before-response ordering); and rolls back both tracker and
+// pipeline if send_fn() fails so no phantom generation strands a prior valid completion.
+bool SendClientTextTurnSynchronized(
+    GeminiTurnCancellationTracker& tracker, GeminiDownlinkPipeline* pipe, std::mutex& tracker_mutex,
+    const std::function<bool()>& is_connected_fn,
+    const std::function<bool(std::uint32_t)>& send_fn,
+    std::uint32_t* out_generation_id = nullptr);
 
 }  // namespace qubito::ai

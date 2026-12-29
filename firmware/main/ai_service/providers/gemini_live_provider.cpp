@@ -423,22 +423,18 @@ AIServiceResult GeminiLiveProvider::sendText(const std::string& text) {
         return AIServiceResult::InvalidArgument;
     }
 
-    // R4-01 / PR7-R2-01: Allocate explicit client generation ID and notify pipeline immediately.
-    std::uint32_t client_gen_id = 0;
-    {
-        std::lock_guard<std::mutex> lock(tracker_mutex_);
-        client_gen_id = cancellation_tracker_.BeginClientGeneration();
-    }
-    if (auto pipe = activePipeline()) {
-        pipe->MarkGenerationOpened(client_gen_id);
-    }
-
+    // R4-01 / PR7-R2-01 / PR7-R3-02: Confirm WebSocket is connected under ws_mutex_ BEFORE
+    // allocating/publishing the client generation, publish before Send(), and roll back on failure.
     const std::string payload = BuildGeminiClientTextTurnJson(text);
-    std::lock_guard<std::mutex> lock(ws_mutex_);
-    if (!websocket_ || !websocket_->IsConnected()) {
-        return AIServiceResult::InvalidState;
-    }
-    return websocket_->Send(payload) ? AIServiceResult::Ok : AIServiceResult::InvalidState;
+    auto pipe = activePipeline();
+    std::lock_guard<std::mutex> ws_lock(ws_mutex_);
+    const bool sent = SendClientTextTurnSynchronized(
+        cancellation_tracker_, pipe.get(), tracker_mutex_,
+        [this]() { return websocket_ && websocket_->IsConnected(); },
+        [this, &payload](std::uint32_t /*gen_id*/) {
+            return websocket_ && websocket_->Send(payload);
+        });
+    return sent ? AIServiceResult::Ok : AIServiceResult::InvalidState;
 }
 
 AIServiceResult GeminiLiveProvider::abortConversation() {
@@ -1082,16 +1078,18 @@ void GeminiLiveProvider::runDownlinkTask(std::uint32_t session_id) {
             vTaskDelay(pdMS_TO_TICKS(kSinkRetrySliceMs));
         }
 
-        // C3-01: Transition Speaking -> Listening ONLY when turnComplete received AND
-        // inbox empty AND decoded buffer empty AND AudioService idle.
-        if (pipe->IsReplyPlaybackFinished(audio.IsPlaybackIdle())) {
-            pipe->SetTurnCompletePending(false);
-            pending_seq = 0;
-            if (state_.load() == AIServiceState::Speaking) {
-                scheduleDeviceState(kDeviceStateListening);
-                setState(AIServiceState::Listening);
-            }
-        }
+        // C3-01 / PR7-R3-01: Atomically check, consume turn completion, and transition
+        // Speaking -> Listening under tracker_mutex_ so no concurrent sendText() generation can
+        // open in the gap between check, clear, and state transition.
+        TryConsumeReplyPlaybackFinished(
+            *pipe, tracker_mutex_, audio.IsPlaybackIdle(),
+            [this, &pending_seq](std::uint32_t /*consumed_gen*/) {
+                pending_seq = 0;
+                if (state_.load() == AIServiceState::Speaking) {
+                    scheduleDeviceState(kDeviceStateListening);
+                    setState(AIServiceState::Listening);
+                }
+            });
 
         const UBaseType_t hwm_words = uxTaskGetStackHighWaterMark(nullptr);
         downlink_stack_hwm_bytes_.store(
