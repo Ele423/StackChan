@@ -97,6 +97,11 @@ This directory contains the independent C1 reviews and the consolidated review d
 - **Claude PR #6 Review 1** — [`review_C1_PR6_Claude_2026-12-28_Review-1.md`](review_C1_PR6_Claude_2026-12-28_Review-1.md)  
   Independent review of exact head `60fba4ae` (CI run `#52394655486`) against the ESP-IDF v6.1.1 and esp-sr sources, with local host and sanitizer runs. Confirms the run9 diagnosis, the WithCaps pairing and downlink peer-reap, the telemetry, and that AFE start-up maps no flash today because there is no `model` partition. Recommends fixing the reap timeout to count ticks rather than yields (`CONFIG_FREERTOS_HZ` defaults to 100) and keeping the no-model-partition assumption documented. **APPROVE PR #6 FOR MERGE AS A SOURCE CHANGE; C1 device readiness remains WAIT pending E4 validation.**
 
+## PR #7 implementation review
+
+- **ChatGPT PR #7 Review 1** — [`review_C1_PR7_ChatGPT_2026-12-28_Review-1.md`](review_C1_PR7_ChatGPT_2026-12-28_Review-1.md)  
+  Read-only source, test, handoff, and CI review of exact PR #7 head `5d0a993c`. Identifies a merge-blocking generation-boundary defect: the pipeline-wide `turn_complete_pending_` flag can survive `FlushGeneration(A)` and prematurely release generation B's prebuffer. Requires generation-aware completion state and a deterministic A-complete/A-interrupted/B-starts regression test. Also notes a lower-priority diagnostic distinction between server `setupComplete` and local capture startup. **REQUEST CHANGES BEFORE MERGE; PR #7 not hardware-validated; C1 remains WAIT.**
+
 ## Current overall disposition
 
 **PR #5:** merged (`8aa7233`), Stage 1 XiaoZhi/StackChan regression passed on CoreS3, Stage 2 Gemini Live blocked on internal SRAM fragmentation (`largest=7680 < 8192`). **PR #6 (`60fba4ae`):** open for independent review; ChatGPT Review 1 recommends merge as a source change, while C1 device readiness remains **WAIT** pending E4 validation. Do not change OTA boot selection or flash Qubito based on this review. Frozen B2 remains preserved untouched in `ota_1`.
