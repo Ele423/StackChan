@@ -1,5 +1,5 @@
 diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
-index 7f7582b5..a7dc3e68 100644
+index 7f7582b5..eabb1b67 100644
 --- a/main/audio/audio_service.cc
 +++ b/main/audio/audio_service.cc
 @@ -28,6 +28,15 @@
@@ -476,7 +476,7 @@ index 7f7582b5..a7dc3e68 100644
      if (audio_engine_initialized_) {
          audio_engine_->EnableDeviceAec(enable);
      } else {
-@@ -761,7 +1021,369 @@ void AudioService::EnableDeviceAec(bool enable) {
+@@ -761,7 +1021,381 @@ void AudioService::EnableDeviceAec(bool enable) {
  
  void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) { callbacks_ = callbacks; }
  
@@ -519,11 +519,23 @@ index 7f7582b5..a7dc3e68 100644
 +    // Fail closed before mutating AFE or route state if PSRAM allocation fails.
 +    ExternalAudioRouteBuffers* newly_allocated = nullptr;
 +    if (needs_buffers) {
++        qubito::ai::ExternalBufferAllocStatus alloc_status =
++            qubito::ai::ExternalBufferAllocStatus::kOk;
 +        newly_allocated =
-+            qubito::ai::LazyExternalBufferSlot<ExternalAudioRouteBuffers>::AllocateDetached();
++            qubito::ai::LazyExternalBufferSlot<ExternalAudioRouteBuffers>::AllocateDetached(
++                &alloc_status);
 +        if (newly_allocated == nullptr) {
-+            ESP_LOGE(TAG, "Failed to allocate PSRAM external audio route buffers (%u B)",
-+                     static_cast<unsigned>(sizeof(ExternalAudioRouteBuffers)));
++            if (alloc_status == qubito::ai::ExternalBufferAllocStatus::kMisaligned) {
++                ESP_LOGE(TAG,
++                         "Rejected misaligned PSRAM external audio route buffers (%u B, required align=%u)",
++                         static_cast<unsigned>(sizeof(ExternalAudioRouteBuffers)),
++                         static_cast<unsigned>(alignof(ExternalAudioRouteBuffers)));
++            } else {
++                ESP_LOGE(TAG,
++                         "Failed to allocate PSRAM external audio route buffers (%u B, align=%u)",
++                         static_cast<unsigned>(sizeof(ExternalAudioRouteBuffers)),
++                         static_cast<unsigned>(alignof(ExternalAudioRouteBuffers)));
++            }
 +            return false;
 +        }
 +    }
@@ -846,7 +858,7 @@ index 7f7582b5..a7dc3e68 100644
      if (!codec_->output_enabled()) {
          esp_timer_stop(audio_power_timer_);
          esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
-@@ -787,7 +1409,9 @@ void AudioService::PlaySound(const std::string_view& ogg) {
+@@ -787,7 +1421,9 @@ void AudioService::PlaySound(const std::string_view& ogg) {
  
  bool AudioService::IsIdle() {
      std::lock_guard<std::mutex> lock(audio_queue_mutex_);
@@ -857,7 +869,7 @@ index 7f7582b5..a7dc3e68 100644
  }
  
  bool AudioService::IsPlaybackIdle() {
-@@ -799,6 +1423,10 @@ void AudioService::ResetDecoder() {
+@@ -799,6 +1435,10 @@ void AudioService::ResetDecoder() {
      bool notify_drained = false;
      {
          std::lock_guard<std::mutex> lock(audio_queue_mutex_);
@@ -868,7 +880,7 @@ index 7f7582b5..a7dc3e68 100644
          ++playback_generation_;
          std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
          if (opus_decoder_ != nullptr) {
-@@ -818,7 +1446,9 @@ void AudioService::ResetDecoder() {
+@@ -818,7 +1458,9 @@ void AudioService::ResetDecoder() {
  }
  
  bool AudioService::IsPlaybackDrainedLocked() const {
@@ -880,7 +892,7 @@ index 7f7582b5..a7dc3e68 100644
  }
  
 diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
-index f8b510f6..d3c42d44 100644
+index f8b510f6..bfa4c4ea 100644
 --- a/main/audio/audio_service.h
 +++ b/main/audio/audio_service.h
 @@ -18,6 +18,7 @@
@@ -939,10 +951,15 @@ index f8b510f6..d3c42d44 100644
  struct AudioTask {
      AudioTaskType type;
      std::vector<int16_t> pcm;
-@@ -103,6 +131,33 @@ struct AudioTask {
+@@ -103,6 +131,38 @@ struct AudioTask {
      uint32_t media_position_ms = 0;
  };
  
++#if defined(ESP_PLATFORM) && defined(__XTENSA__)
++static_assert(sizeof(AudioTask) == 28,
++              "AudioTask must stay at the 28-byte B2 Xtensa layout to prevent internal .bss growth");
++#endif
++
 +struct ExternalAudioFrame {
 +    uint32_t session_id = 0;
 +    uint32_t turn_id = 0;
@@ -973,7 +990,7 @@ index f8b510f6..d3c42d44 100644
  struct DebugStatistics {
      uint32_t input_count = 0;
      uint32_t decode_count = 0;
-@@ -141,6 +196,26 @@ public:
+@@ -141,6 +201,26 @@ public:
  
      void SetCallbacks(AudioServiceCallbacks& callbacks);
  
@@ -1000,7 +1017,7 @@ index f8b510f6..d3c42d44 100644
      bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
      std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
      void PlaySound(const std::string_view& sound);
-@@ -156,9 +231,11 @@ private:
+@@ -156,9 +236,11 @@ private:
      void* opus_encoder_ = nullptr;
      void* opus_decoder_ = nullptr;
      std::mutex decoder_mutex_;
@@ -1012,7 +1029,7 @@ index f8b510f6..d3c42d44 100644
  
      // Encoder/Decoder state
      int encoder_sample_rate_ = 16000;
-@@ -178,7 +255,7 @@ private:
+@@ -178,7 +260,7 @@ private:
      TaskHandle_t audio_input_task_handle_ = nullptr;
      TaskHandle_t audio_output_task_handle_ = nullptr;
      TaskHandle_t opus_codec_task_handle_ = nullptr;
@@ -1021,7 +1038,7 @@ index f8b510f6..d3c42d44 100644
      std::condition_variable audio_queue_cv_;
      // Testing records up to AUDIO_TESTING_MAX_DURATION_MS, then swaps into the
      // decode queue. Both queues must share this capacity so swap() is valid.
-@@ -190,6 +267,23 @@ private:
+@@ -190,6 +272,23 @@ private:
          audio_testing_queue_;
      FixedQueue<AudioTask, MAX_ENCODE_TASKS_IN_QUEUE> audio_encode_queue_;
      FixedQueue<AudioTask, MAX_PLAYBACK_TASKS_IN_QUEUE> audio_playback_queue_;
@@ -1045,7 +1062,7 @@ index f8b510f6..d3c42d44 100644
      bool decode_in_flight_ = false;
      bool output_in_flight_ = false;
      bool playback_drained_notified_ = true;
-@@ -215,6 +309,9 @@ private:
+@@ -215,6 +314,9 @@ private:
      void AudioOutputTask();
      void OpusCodecTask();
      void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);

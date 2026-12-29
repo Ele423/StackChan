@@ -111,6 +111,8 @@ struct FaultInjectAllocator {
     static std::atomic<int> alloc_calls;
     static std::atomic<int> free_calls;
     static std::atomic<std::size_t> last_alloc_bytes;
+    static std::atomic<std::size_t> last_alloc_alignment;
+    static std::atomic<std::size_t> last_free_alignment;
     static std::atomic<bool> fail_next;
     static std::atomic<bool> misalign_next;
 
@@ -118,13 +120,16 @@ struct FaultInjectAllocator {
         alloc_calls.store(0);
         free_calls.store(0);
         last_alloc_bytes.store(0);
+        last_alloc_alignment.store(0);
+        last_free_alignment.store(0);
         fail_next.store(false);
         misalign_next.store(false);
     }
 
-    static void* Allocate(std::size_t bytes) noexcept {
+    static void* Allocate(std::size_t bytes, std::size_t alignment) noexcept {
         alloc_calls.fetch_add(1);
         last_alloc_bytes.store(bytes);
+        last_alloc_alignment.store(alignment);
         if (fail_next.exchange(false)) {
             return nullptr;
         }
@@ -138,27 +143,29 @@ struct FaultInjectAllocator {
             raw[0] = 0x5A;
             return raw + 1;
         }
-        void* p = ::operator new(bytes, std::nothrow);
-        return p;
+        return ::operator new(bytes, std::align_val_t{alignment}, std::nothrow);
     }
 
-    static void Deallocate(void* ptr) noexcept {
+    static void Deallocate(void* ptr, std::size_t alignment) noexcept {
         if (ptr == nullptr) {
             return;
         }
         free_calls.fetch_add(1);
+        last_free_alignment.store(alignment);
         auto* byte_ptr = static_cast<std::uint8_t*>(ptr);
         if ((reinterpret_cast<std::uintptr_t>(byte_ptr) & 1u) != 0 && byte_ptr[-1] == 0x5A) {
             ::operator delete(byte_ptr - 1);
             return;
         }
-        ::operator delete(ptr);
+        ::operator delete(ptr, std::align_val_t{alignment});
     }
 };
 
 std::atomic<int> FaultInjectAllocator::alloc_calls{0};
 std::atomic<int> FaultInjectAllocator::free_calls{0};
 std::atomic<std::size_t> FaultInjectAllocator::last_alloc_bytes{0};
+std::atomic<std::size_t> FaultInjectAllocator::last_alloc_alignment{0};
+std::atomic<std::size_t> FaultInjectAllocator::last_free_alignment{0};
 std::atomic<bool> FaultInjectAllocator::fail_next{false};
 std::atomic<bool> FaultInjectAllocator::misalign_next{false};
 
@@ -643,6 +650,55 @@ void TestConcurrentProducerConsumerAcquireRelease() {
     Expect(TrackedPlaybackFrame::live_instances.load() == 0, "PR8-06: zero leaked playback frames");
 }
 
+void TestAlignedAllocationContractAndGuards() {
+    FaultInjectAllocator::Reset();
+    static_assert(alignof(MockRouteBuffers) >= 8,
+                  "MockRouteBuffers must require >= 8-byte alignment (uint64_t)");
+
+    // 1. OOM reports kOutOfMemory and still requests alignof(MockRouteBuffers).
+    qubito::ai::ExternalBufferAllocStatus status = qubito::ai::ExternalBufferAllocStatus::kOk;
+    FaultInjectAllocator::fail_next.store(true);
+    Expect(TestSlot::AllocateDetached(&status) == nullptr, "PR8-07: OOM returns nullptr");
+    Expect(status == qubito::ai::ExternalBufferAllocStatus::kOutOfMemory,
+           "PR8-07: OOM sets ExternalBufferAllocStatus::kOutOfMemory");
+    Expect(FaultInjectAllocator::last_alloc_alignment.load() == alignof(MockRouteBuffers),
+           "PR8-07: requested alignment equals alignof(MockRouteBuffers)");
+    Expect(FaultInjectAllocator::last_alloc_bytes.load() == sizeof(MockRouteBuffers),
+           "PR8-07: requested size equals sizeof(MockRouteBuffers)");
+
+    // 2. Misaligned return reports kMisaligned and frees with matching alignment.
+    FaultInjectAllocator::misalign_next.store(true);
+    Expect(TestSlot::AllocateDetached(&status) == nullptr, "PR8-07: misaligned returns nullptr");
+    Expect(status == qubito::ai::ExternalBufferAllocStatus::kMisaligned,
+           "PR8-07: misaligned sets ExternalBufferAllocStatus::kMisaligned");
+    Expect(FaultInjectAllocator::last_free_alignment.load() == alignof(MockRouteBuffers),
+           "PR8-07: misaligned free passes matching alignof(MockRouteBuffers)");
+
+    // 3. Normal allocate + destroy reports kOk and passes exact alignment both ways.
+    MockRouteBuffers* ok_buf = TestSlot::AllocateDetached(&status);
+    Expect(ok_buf != nullptr && status == qubito::ai::ExternalBufferAllocStatus::kOk,
+           "PR8-07: normal aligned allocation succeeds with kOk");
+    Expect((reinterpret_cast<std::uintptr_t>(ok_buf) % alignof(MockRouteBuffers)) == 0,
+           "PR8-07: returned pointer satisfies alignof(MockRouteBuffers)");
+    TestSlot::DestroyDetached(ok_buf);
+    Expect(FaultInjectAllocator::last_free_alignment.load() == alignof(MockRouteBuffers),
+           "PR8-07: DestroyDetached passes matching alignof(MockRouteBuffers)");
+
+    // 4. DefaultPsramBufferAllocator rejects invalid size, non-power-of-two alignment, and overflow.
+    using DefaultAlloc = qubito::ai::DefaultPsramBufferAllocator;
+    Expect(DefaultAlloc::Allocate(0, 8) == nullptr, "PR8-07: zero-byte alloc rejected");
+    Expect(DefaultAlloc::Allocate(64, 0) == nullptr, "PR8-07: zero alignment rejected");
+    Expect(DefaultAlloc::Allocate(64, 3) == nullptr, "PR8-07: non-power-of-two alignment rejected");
+    Expect(DefaultAlloc::Allocate(64, 6) == nullptr, "PR8-07: alignment=6 rejected");
+    Expect(DefaultAlloc::Allocate(std::numeric_limits<std::size_t>::max(), 8) == nullptr,
+           "PR8-07: size + alignment overflow rejected");
+    void* default_ok = DefaultAlloc::Allocate(sizeof(MockRouteBuffers), alignof(MockRouteBuffers));
+    Expect(default_ok != nullptr &&
+               (reinterpret_cast<std::uintptr_t>(default_ok) % alignof(MockRouteBuffers)) == 0,
+           "PR8-07: DefaultPsramBufferAllocator returns aligned memory");
+    DefaultAlloc::Deallocate(default_ok, alignof(MockRouteBuffers));
+}
+
 }  // namespace
 
 int main() {
@@ -652,6 +708,7 @@ int main() {
     TestQueueResetGenerationInvalidationAndCancellation();
     TestDuplicateAdoptNeverLeaks();
     TestConcurrentProducerConsumerAcquireRelease();
+    TestAlignedAllocationContractAndGuards();
 
     if (g_failures == 0) {
         std::cout << "external_audio_route_test: ALL PASSED\n";

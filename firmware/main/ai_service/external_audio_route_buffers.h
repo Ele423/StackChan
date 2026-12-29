@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <new>
 #include <optional>
 #include <utility>
@@ -72,23 +73,50 @@ private:
     std::size_t size_ = 0;
 };
 
+enum class ExternalBufferAllocStatus : std::uint8_t {
+    kOk = 0,
+    kOutOfMemory = 1,
+    kMisaligned = 2,
+};
+
 struct DefaultPsramBufferAllocator {
-    static void* Allocate(std::size_t bytes) noexcept {
+    static bool IsValidRequest(std::size_t bytes, std::size_t alignment) noexcept {
+        if (bytes == 0 || alignment == 0) {
+            return false;
+        }
+        if ((alignment & (alignment - 1)) != 0) {
+            return false;
+        }
+        if (bytes > (std::numeric_limits<std::size_t>::max() - alignment)) {
+            return false;
+        }
+        return true;
+    }
+
+    static void* Allocate(std::size_t bytes, std::size_t alignment) noexcept {
+        if (!IsValidRequest(bytes, alignment)) {
+            return nullptr;
+        }
 #ifdef ESP_PLATFORM
-        return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        // PR8-01: ESP-IDF TLSF heap_caps_malloc() guarantees 4-byte alignment only,
+        // whereas ExternalAudioRouteBuffers requires 8-byte alignment (uint64_t).
+        // heap_caps_aligned_alloc() guarantees the requested power-of-two alignment
+        // and pairs cleanly with heap_caps_free() (heap_caps_aligned_free is deprecated).
+        return heap_caps_aligned_alloc(alignment, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 #else
-        return ::operator new(bytes, std::nothrow);
+        return ::operator new(bytes, std::align_val_t{alignment}, std::nothrow);
 #endif
     }
 
-    static void Deallocate(void* ptr) noexcept {
+    static void Deallocate(void* ptr, std::size_t alignment) noexcept {
         if (ptr == nullptr) {
             return;
         }
 #ifdef ESP_PLATFORM
+        (void)alignment;
         heap_caps_free(ptr);
 #else
-        ::operator delete(ptr);
+        ::operator delete(ptr, std::align_val_t{alignment});
 #endif
     }
 };
@@ -106,6 +134,12 @@ struct DefaultPsramBufferAllocator {
 //   audio_queue_mutex_ critical section; producers/consumers move frames by value.
 template <typename BuffersT, typename Allocator = DefaultPsramBufferAllocator>
 class LazyExternalBufferSlot {
+    static_assert(sizeof(BuffersT) > 0, "External route buffers must be non-empty");
+    static_assert((alignof(BuffersT) & (alignof(BuffersT) - 1)) == 0,
+                  "External route buffer alignment must be a power of two");
+    static_assert((sizeof(BuffersT) % alignof(BuffersT)) == 0,
+                  "External route buffer size must be a multiple of its alignment");
+
 public:
     LazyExternalBufferSlot() noexcept = default;
     LazyExternalBufferSlot(const LazyExternalBufferSlot&) = delete;
@@ -120,14 +154,23 @@ public:
         }
     }
 
-    static BuffersT* AllocateDetached() noexcept {
-        void* raw = Allocator::Allocate(sizeof(BuffersT));
+    static BuffersT* AllocateDetached(ExternalBufferAllocStatus* status_out = nullptr) noexcept {
+        void* raw = Allocator::Allocate(sizeof(BuffersT), alignof(BuffersT));
         if (raw == nullptr) {
+            if (status_out != nullptr) {
+                *status_out = ExternalBufferAllocStatus::kOutOfMemory;
+            }
             return nullptr;
         }
         if ((reinterpret_cast<std::uintptr_t>(raw) % alignof(BuffersT)) != 0) {
-            Allocator::Deallocate(raw);
+            Allocator::Deallocate(raw, alignof(BuffersT));
+            if (status_out != nullptr) {
+                *status_out = ExternalBufferAllocStatus::kMisaligned;
+            }
             return nullptr;
+        }
+        if (status_out != nullptr) {
+            *status_out = ExternalBufferAllocStatus::kOk;
         }
         return new (raw) BuffersT();
     }
@@ -137,7 +180,7 @@ public:
             return;
         }
         ptr->~BuffersT();
-        Allocator::Deallocate(ptr);
+        Allocator::Deallocate(ptr, alignof(BuffersT));
     }
 
     // Publishes a detached allocation once. Returns nullptr if adopted; if

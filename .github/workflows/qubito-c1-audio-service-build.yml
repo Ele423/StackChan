@@ -100,10 +100,24 @@ jobs:
                   line,
               )
               if m:
-                  secs[m.group(1)] = int(m.group(3), 16)
-          data_sz = secs.get(".dram0.data", 0)
-          bss_sz = secs.get(".dram0.bss", 0)
-          print(f"ELF .dram0.data={data_sz} B .dram0.bss={bss_sz} B TOTAL_DRAM={data_sz + bss_sz} B")
+                  sec_name = m.group(1)
+                  sec_size = int(m.group(3), 16)
+                  if sec_name in (".dram0.data", ".dram0.bss") and sec_name in secs:
+                      raise SystemExit(f"ERROR: duplicate ELF section entry for {sec_name}")
+                  secs[sec_name] = sec_size
+          required_secs = (".dram0.data", ".dram0.bss")
+          missing = [name for name in required_secs if name not in secs]
+          if missing:
+              raise SystemExit(
+                  f"ERROR: required ELF DRAM section(s) missing or unparsed: {', '.join(missing)}"
+              )
+          data_sz = secs[".dram0.data"]
+          bss_sz = secs[".dram0.bss"]
+          if data_sz <= 0 or bss_sz <= 0:
+              raise SystemExit(
+                  f"ERROR: invalid ELF DRAM section size (.dram0.data={data_sz}, .dram0.bss={bss_sz})"
+              )
+          print(f"ELF .dram0.data={data_sz} B .dram0.bss={bss_sz} B DRAM_DATA_BSS={data_sz + bss_sz} B")
           nm_out = subprocess.check_output(
               ["xtensa-esp32s3-elf-nm", "-S", "-C", "--radix=d", elf], text=True
           )
