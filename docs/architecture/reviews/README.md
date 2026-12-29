@@ -116,6 +116,9 @@ This directory contains the independent C1 reviews and the consolidated review d
   Independent review of exact head `32bb1e9c3b804d91c433dce9f6192e4e3e801d93`. Confirms the Review 2 no-audio modelTurn fix, but identifies a remaining check/consume race between `IsReplyPlaybackFinished()` and `SetTurnCompletePending(false)` when `sendText()` opens a newer generation concurrently, plus phantom generation admission when the WebSocket check or send fails. Requires atomic generation-aware completion consumption, synchronized provider state transition, and failed-send rollback/tests. **REQUEST CHANGES BEFORE MERGE; PR #7 not hardware-validated; C1 remains WAIT.**
 
 
+- **Claude PR #7 Review 3** — [`review_C1_PR7_Claude_2026-12-28_Review-3.md`](review_C1_PR7_Claude_2026-12-28_Review-3.md)  
+  Review of head `32bb1e9c` (CI run `#52443743354`) with local host and sanitizer runs. Corrects Claude Review 2, which missed PR7-R2-01, and confirms PR7-R2-01 is now closed (opened-generation tracking, test 18i). Agrees with both ChatGPT Review 3 findings at the code level, while noting that nothing in C1 calls `sendText()` today. Recommends the simplest fix: one atomic check-and-consume of the completion, and either open a client generation only on a live socket with rollback on a failed send, or disable `sendText()` for C1. **NOT YET — two small changes before merge; C1 remains WAIT.**
+
 ## Current overall disposition
 
 **PR #5:** merged (`8aa7233`), Stage 1 XiaoZhi/StackChan regression passed on CoreS3, Stage 2 Gemini Live blocked on internal SRAM fragmentation (`largest=7680 < 8192`). **PR #6 (`60fba4ae`):** open for independent review; ChatGPT Review 1 recommends merge as a source change, while C1 device readiness remains **WAIT** pending E4 validation. Do not change OTA boot selection or flash Qubito based on this review. Frozen B2 remains preserved untouched in `ota_1`.
