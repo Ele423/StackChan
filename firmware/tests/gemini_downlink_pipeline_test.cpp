@@ -1640,6 +1640,97 @@ int main() {
             check(pipe.IsReplyPlaybackFinished(true),
                   "PR7-18h: IsReplyPlaybackFinished becomes true once gen=2 turnComplete(2) arrives");
         }
+
+        // 18i. PR7-R2-01 (ChatGPT Review 2): B opens via no-audio modelTurn before B's first
+        //      audio chunk arrives while A's completion is still pending -> AudioService becomes
+        //      idle -> IsReplyPlaybackFinished(true) MUST stay false (no early Speaking ->
+        //      Listening transition), suppressed modelTurn must not advance opened gen, and B
+        //      still prebuffers & completes cleanly on its own turnComplete.
+        {
+            std::uint64_t fake_ms = 5000;
+            PipelineConfig cfg;
+            cfg.prebuffer_frames = 4;
+            cfg.prebuffer_max_wait_ms = 300;
+            GeminiDownlinkPipeline pipe(cfg, [&]() { return fake_ms; },
+                                        [&](std::uint32_t ms) { fake_ms += ms; });
+            GeminiTurnCancellationTracker tracker;
+            check(pipe.InitializeSessionPool(), "PR7-18i: init pool");
+
+            const std::vector<std::int16_t> frame_60ms(1440, 33);
+            int submitted_a = 0;
+            int submitted_b = 0;
+            auto sink = [&](DecodedPcmFrame& f) {
+                if (f.generation_id == 1) ++submitted_a;
+                if (f.generation_id == 2) ++submitted_b;
+                return SinkWriteResult::kAccepted;
+            };
+
+            // 1. Open generation A (gen=1), push audio, signal turnComplete(1), drain A.
+            std::uint32_t gen_a = 0;
+            check(tracker.OnServerModelTurn(fake_ms, gen_a) && gen_a == 1,
+                  "PR7-18i: tracker opens gen A (1)");
+            pipe.MarkGenerationOpened(gen_a);
+            check(pipe.LatestOpenedGenerationId() == 1, "PR7-18i: pipeline tracks opened gen=1");
+            check(pipe.PushDecodedFramesWait(gen_a, 24000, frame_60ms), "PR7-18i: push gen A");
+            const auto term_a = tracker.OnServerTerminalEvent(TerminalEventKind::kTurnComplete);
+            pipe.SetTurnCompletePending(true, term_a.generation_id);
+            check(pipe.DrainDecodedToSink(sink, true) && submitted_a == 1,
+                  "PR7-18i: gen A drained");
+
+            // 2. AudioService is still playing A -> reply playback not finished.
+            check(!pipe.IsReplyPlaybackFinished(false) && pipe.IsTurnCompletePending(),
+                  "PR7-18i: playback not finished while AudioService busy playing A");
+
+            // 3. Open generation B (gen=2) via modelTurn with NO audio chunks yet.
+            std::uint32_t gen_b = 0;
+            const bool accept_b = tracker.OnServerModelTurn(fake_ms, gen_b);
+            check(accept_b && gen_b == 2, "PR7-18i: tracker opens gen B (2) on no-audio modelTurn");
+            if (accept_b) {
+                pipe.MarkGenerationOpened(gen_b);
+            }
+            check(pipe.LatestOpenedGenerationId() == 2 && pipe.IsDecodedBufferEmpty(),
+                  "PR7-18i: pipeline knows gen=2 opened before any gen=2 audio arrives");
+
+            // 4. AudioService finishes A and becomes idle BEFORE B's first audio arrives ->
+            //    IsReplyPlaybackFinished(true) MUST stay false (no early Speaking -> Listening)!
+            check(!pipe.IsReplyPlaybackFinished(true),
+                  "PR7-18i: IsReplyPlaybackFinished(true) remains false while gen B has no audio yet");
+
+            // 5. Enqueue B audio below threshold (2 < 4) -> normal prebuffering holds B.
+            check(pipe.PushDecodedFramesWait(gen_b, 24000, frame_60ms),
+                  "PR7-18i: push gen B frame 1");
+            check(pipe.PushDecodedFramesWait(gen_b, 24000, frame_60ms),
+                  "PR7-18i: push gen B frame 2");
+            fake_ms += 40;
+            check(pipe.DrainDecodedToSink(sink, false) && submitted_b == 0,
+                  "PR7-18i: gen B holds in prebuffer below threshold");
+
+            // 6. Signal B's own turnComplete(2) -> B releases immediately, drains, and finishes.
+            const auto term_b = tracker.OnServerTerminalEvent(TerminalEventKind::kTurnComplete);
+            pipe.SetTurnCompletePending(true, term_b.generation_id);
+            check(pipe.DrainDecodedToSink(sink, true) && submitted_b == 2,
+                  "PR7-18i: gen B releases promptly on turnComplete(2)");
+            check(pipe.Telemetry().prebuffer_timeout_releases == 0 &&
+                      pipe.IsReplyPlaybackFinished(true),
+                  "PR7-18i: gen B completes cleanly after draining and AudioService idle");
+
+            // 7. Suppressed modelTurn during cancellation must NOT advance LatestOpenedGenerationId.
+            std::uint32_t gen_c = 0;
+            check(tracker.OnServerModelTurn(fake_ms, gen_c) && gen_c == 3,
+                  "PR7-18i: tracker opens gen C (3)");
+            const auto abort_c = tracker.OnLocalAbort(fake_ms);
+            pipe.FlushGeneration(abort_c.cancelled_generation_id);
+            std::uint32_t suppressed_gen = 0;
+            const bool accept_suppressed = tracker.OnServerModelTurn(fake_ms + 10, suppressed_gen);
+            check(!accept_suppressed, "PR7-18i: late modelTurn during suppression rejected");
+            if (accept_suppressed) {
+                pipe.MarkGenerationOpened(suppressed_gen);
+            }
+            // Even if MarkGenerationOpened were called with cancelled gen_c, pipeline rejects it.
+            pipe.MarkGenerationOpened(gen_c);
+            check(pipe.LatestOpenedGenerationId() == 2,
+                  "PR7-18i: suppressed/cancelled generation never advances LatestOpenedGenerationId");
+        }
     }
 
     std::cout << (failures == 0 ? "All Gemini downlink pipeline tests passed.\n"

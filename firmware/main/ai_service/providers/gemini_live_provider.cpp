@@ -423,10 +423,14 @@ AIServiceResult GeminiLiveProvider::sendText(const std::string& text) {
         return AIServiceResult::InvalidArgument;
     }
 
-    // R4-01: Allocate explicit client generation ID before sending a text turn.
+    // R4-01 / PR7-R2-01: Allocate explicit client generation ID and notify pipeline immediately.
+    std::uint32_t client_gen_id = 0;
     {
         std::lock_guard<std::mutex> lock(tracker_mutex_);
-        cancellation_tracker_.BeginClientGeneration();
+        client_gen_id = cancellation_tracker_.BeginClientGeneration();
+    }
+    if (auto pipe = activePipeline()) {
+        pipe->MarkGenerationOpened(client_gen_id);
     }
 
     const std::string payload = BuildGeminiClientTextTurnJson(text);
@@ -897,14 +901,18 @@ void GeminiLiveProvider::processRawServerFrame(
         scheduleDisplayMessage("assistant", event.output_transcript);
     }
 
-    // R4-01 + Claude R4 + PR5-05: Voice generation opens on ANY serverContent.modelTurn,
-    // even when that event contains no audio chunks yet.
+    // R4-01 + Claude R4 + PR5-05 + PR7-R2-01: Voice generation opens on ANY serverContent.modelTurn,
+    // even when that event contains no audio chunks yet. Notify the pipeline immediately on accepted
+    // modelTurn (never when suppressed) so an older generation's completion cannot end Speaking early.
     if (event.has_model_turn) {
         std::uint32_t gen_id = 0;
         bool accept_audio = false;
         {
             std::lock_guard<std::mutex> lock(tracker_mutex_);
             accept_audio = cancellation_tracker_.OnServerModelTurn(EspNowMs(), gen_id);
+        }
+        if (accept_audio && pipe) {
+            pipe->MarkGenerationOpened(gen_id);
         }
 
         if (!event.audio_chunks.empty() && pipe) {

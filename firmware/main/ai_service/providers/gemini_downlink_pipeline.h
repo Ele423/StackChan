@@ -433,6 +433,12 @@ public:
                generation_id <= cancelled_generation_floor_.load(std::memory_order_acquire);
     }
 
+    // PR7-R2-01: Records that an accepted modelTurn or client turn opened generation_id before
+    // its first decoded audio frame arrives, preventing an older generation's pending completion
+    // from triggering an early Speaking -> Listening transition during that interval.
+    void MarkGenerationOpened(std::uint32_t generation_id);
+    std::uint32_t LatestOpenedGenerationId() const;
+
     // Marks turnComplete received for generation_id (PR7-01: generation-scoped so an older
     // or cancelled generation's completion can never release a newer generation's prebuffer
     // or trigger an early Speaking -> Listening transition).
@@ -440,8 +446,8 @@ public:
     bool IsTurnCompletePending() const;
     std::uint32_t TurnCompleteGenerationId() const;
 
-    // C3-01 / PR7-01: True ONLY when turnComplete was received for the latest decoded generation
-    // AND inbox empty AND decoded buffer empty AND AudioService::IsPlaybackIdle().
+    // C3-01 / PR7-01 / PR7-R2-01: True ONLY when turnComplete covers both the latest opened and
+    // latest decoded generation AND inbox empty AND decoded buffer empty AND AudioService idle.
     bool IsReplyPlaybackFinished(bool audio_service_playback_idle) const;
 
     bool HasStreamFailure() const;
@@ -474,6 +480,7 @@ private:
     std::atomic<std::uint32_t> cancelled_generation_floor_{0};
     bool turn_complete_pending_ = false;
     std::uint32_t turn_complete_generation_id_ = 0;
+    std::uint32_t latest_opened_generation_id_ = 0;
     std::uint32_t latest_decoded_generation_id_ = 0;
     bool stream_failed_ = false;
     std::string stream_failure_reason_;
