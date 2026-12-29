@@ -111,6 +111,11 @@ This directory contains the independent C1 reviews and the consolidated review d
 - **Claude PR #7 Review 2** — [`review_C1_PR7_Claude_2026-12-28_Review-2.md`](review_C1_PR7_Claude_2026-12-28_Review-2.md)  
   Review of the PR #7 revision (head `08a46439`, CI run `#52441176046`) with local host and sanitizer runs. Confirms CI matches the exact head and that PR7-01 is closed: generation-aware completion in the prebuffer, `FlushGeneration` and `IsReplyPlaybackFinished`, including the no-flush early-Listening case, with tests 18g and 18h. Also confirms PR7-02 (separate `setupComplete` and `capture_start_failed`, test 18f) and the firmware-wide AES note. **APPROVE PR #7 FOR MERGE AS A SOURCE CHANGE; C1 device readiness remains WAIT pending E4 validation, including a XiaoZhi check.**
 
+
+- **ChatGPT PR #7 Review 3** — [`review_C1_PR7_ChatGPT_2026-12-28_Review-3.md`](review_C1_PR7_ChatGPT_2026-12-28_Review-3.md)  
+  Independent review of exact head `32bb1e9c3b804d91c433dce9f6192e4e3e801d93`. Confirms the Review 2 no-audio modelTurn fix, but identifies a remaining check/consume race between `IsReplyPlaybackFinished()` and `SetTurnCompletePending(false)` when `sendText()` opens a newer generation concurrently, plus phantom generation admission when the WebSocket check or send fails. Requires atomic generation-aware completion consumption, synchronized provider state transition, and failed-send rollback/tests. **REQUEST CHANGES BEFORE MERGE; PR #7 not hardware-validated; C1 remains WAIT.**
+
+
 ## Current overall disposition
 
 **PR #5:** merged (`8aa7233`), Stage 1 XiaoZhi/StackChan regression passed on CoreS3, Stage 2 Gemini Live blocked on internal SRAM fragmentation (`largest=7680 < 8192`). **PR #6 (`60fba4ae`):** open for independent review; ChatGPT Review 1 recommends merge as a source change, while C1 device readiness remains **WAIT** pending E4 validation. Do not change OTA boot selection or flash Qubito based on this review. Frozen B2 remains preserved untouched in `ota_1`.
