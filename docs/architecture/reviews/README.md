@@ -143,9 +143,18 @@ This directory contains the independent C1 reviews and the consolidated review d
 - **Claude Review 2** — [`review_C1_E4_XiaoZhi_Claude_2026-12-29_Review-2.md`](review_C1_E4_XiaoZhi_Claude_2026-12-29_Review-2.md)  
   Review of the Work Item 3 report Revision 3 (`f910c4e`). Confirms the §7 attribution: the +2,360 B growth of `Application::GetInstance()::instance` matches Claude Review 1's ~2.3 KB queue estimate, and `8aa7233`'s 2,352 B deficit minus the 148 B saved by software AES independently reproduces the 2,208 B gap. Approves the PR #8 scope with changes: allocate the PSRAM route buffers once and keep them for the service's lifetime rather than freeing on every release, keep the `AudioTask` split contained, add a CI size guard on `Application::GetInstance()::instance`, and state that PR #8 may not be enough on its own since B2 has no recorded active XiaoZhi session. **Work Item 3 FAIL; PR #8 scope APPROVED WITH CHANGES; C1 device readiness WAIT.**
 
+- **ChatGPT Review 2** — [`review_C1_E4_XiaoZhi_ChatGPT_2026-12-29_Review-2.md`](review_C1_E4_XiaoZhi_ChatGPT_2026-12-29_Review-2.md)  
+  Independent review of Work Item 3 Revision 3 (`f910c4e`). Accepts the byte-exact static DRAM attribution (`+2,208 B` net, `+2,360 B` in `Application::GetInstance()::instance`, `-148 B` software AES, `0 B` in C1 AI/Gemini objects, unchanged listed `sdkconfig` flags) and retains the ~808 B dynamic delta and `errno=12` allocation site as open. Supports PR #8 with aligned refinements: restore shared `AudioTask` layout, lazily allocate PSRAM external-route buffers once on first acquire and retain until `~AudioService()`, provide exact target-ABI memory accounting (confirmed from post-PR #8 ELF), add a CI singleton-size guard, and keep PR #8 narrow. **Work Item 3 FAIL; PR #8 direction SUPPORTED WITH REFINEMENTS; C1 device readiness WAIT.**
+
+## C1 PR #8 Plan (XiaoZhi internal-SRAM static `.bss` recovery)
+
+- **PR #8 Implementation & Verification Plan** — [`handoff_C1_PR8_ChatGPT_Claude_2026-12-29.md`](handoff_C1_PR8_ChatGPT_Claude_2026-12-29.md)  
+  Complete design and verification plan incorporating all ChatGPT Review 2 (`E4-R2-1`–`E4-R2-8`) and Claude Review 2 (`§2`–`§5`) refinements: exact 32-bit Xtensa target-ABI accounting, lazy one-time PSRAM buffer lifetime + full 10-site lock/null-safety audit, shared `AudioTask` restoration, CoreS3 CI `Application::GetInstance()::instance <= 3900 B` guard, host unit test plan, strict non-goals, and pre-merge / post-merge hardware gates. **Plan only; zero code or device changes made.**
+
 ## Current overall disposition
 
-**PR #5:** merged (`8aa7233`), Stage 1 XiaoZhi/StackChan regression passed on CoreS3, Stage 2 Gemini Live blocked on internal SRAM fragmentation (`largest=7680 < 8192`). **PR #6 (`60fba4ae`):** open for independent review; ChatGPT Review 1 recommends merge as a source change, while C1 device readiness remains **WAIT** pending E4 validation. Do not change OTA boot selection or flash Qubito based on this review. Frozen B2 remains preserved untouched in `ota_1`.
+**PR #5 (`8aa7233`):** merged; note that the archived Stage 1 log (`c1-boot-stage1.log`) is boot-to-idle only (`min=16 B` after WakeNet, not an active XiaoZhi voice pass), and Stage 2 Gemini Live was blocked on internal SRAM fragmentation (`largest=7680 < 8192`). **PR #6 (`3027e0c`) & PR #7 (`b055f40`):** merged into `qubito-c1-provider-framework`; Work Item 1 provenance is **Verified**, while Post-E4 Work Item 3 XiaoZhi regression on `b055f40` is **FAIL** due to internal-SRAM pressure (`+2,360 B` in `Application::GetInstance()::instance`). **PR #8:** plan published for review; implementation not yet started. **C1 device readiness:** **WAIT**. Do not change OTA boot selection or flash Qubito without separate explicit owner approval. Frozen B2 remains preserved untouched in `ota_1`.
+
 
 ## Evidence boundary
 
