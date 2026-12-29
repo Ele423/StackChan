@@ -80,13 +80,6 @@ struct TerminalDecision {
 //   - Recovers via a bounded 5 s timeout if a terminal event is never received (C3-05).
 //   - Shares the same session-scoped monotonic generation namespace (1, 2, 3, ...) as AudioService's
 //     external turn_id (reset to 0 when ReleaseExternalAudioRoute runs).
-struct ClientGenerationRollback {
-    std::uint32_t generation_id = 0;
-    std::uint32_t prev_active_generation_id = 0;
-    GenerationState prev_state = GenerationState::kIdle;
-    std::uint64_t prev_suppress_started_ms = 0;
-};
-
 class GeminiTurnCancellationTracker {
 public:
     explicit GeminiTurnCancellationTracker(
@@ -94,13 +87,9 @@ public:
 
     void Reset();
 
-    // Allocates a monotonic generation ID before sending an explicit client turn (R4-01).
-    // Optionally captures a rollback token in case transport send fails (PR7-R3-02).
-    std::uint32_t BeginClientGeneration(ClientGenerationRollback* out_rollback = nullptr);
-
-    // Rolls back an unconfirmed client generation if Send() failed and no newer transition
-    // superseded it (generation IDs remain monotonic).
-    bool RollbackClientGeneration(const ClientGenerationRollback& rollback);
+    // Allocates a monotonic generation ID before sending an explicit client turn (R4-01;
+    // deferred out of Phase C1 voice-only runtime, retained for protocol/unit-test coverage).
+    std::uint32_t BeginClientGeneration();
 
     // Called on incoming serverContent.modelTurn (R4-01 / Claude R4 / PR5-05).
     // Returns true if audio for this modelTurn should be accepted; false if suppressed.
@@ -445,14 +434,9 @@ public:
                generation_id <= cancelled_generation_floor_.load(std::memory_order_acquire);
     }
 
-    // PR7-R2-01 / PR7-R3-02: Records that an accepted modelTurn or client turn opened
-    // generation_id before its first decoded audio frame arrives. Returns true if
-    // latest_opened_generation_id_ advanced (and optionally outputs its previous value for
-    // rollback on failed client Send()).
-    bool MarkGenerationOpened(std::uint32_t generation_id,
-                              std::uint32_t* out_prev_opened = nullptr);
-    bool RollbackOpenedGeneration(std::uint32_t generation_id,
-                                  std::uint32_t prev_opened_generation_id);
+    // PR7-R2-01: Records that an accepted server modelTurn opened generation_id before its
+    // first decoded audio frame arrives. Returns true if latest_opened_generation_id_ advanced.
+    bool MarkGenerationOpened(std::uint32_t generation_id);
     std::uint32_t LatestOpenedGenerationId() const;
 
     // Marks turnComplete received for generation_id (PR7-01: generation-scoped so an older
@@ -522,21 +506,16 @@ private:
 };
 
 // PR7-R3-01: Synchronizes atomic completion consumption with the provider's state transition
-// under tracker_mutex so no concurrent client generation can open between check, consume, and
-// Speaking -> Listening transition. Lock order: ws_mutex_ -> tracker_mutex_ -> pipe->mutex_ -> mutex_.
+// under tracker_mutex so no concurrent generation-open can interleave between check, consume,
+// and Speaking -> Listening transition. Lock order: ws_mutex_ -> tracker_mutex_ -> pipe->mutex_ -> mutex_.
 bool TryConsumeReplyPlaybackFinished(
     GeminiDownlinkPipeline& pipe, std::mutex& tracker_mutex, bool audio_service_playback_idle,
     const std::function<void(std::uint32_t)>& on_finished_locked,
     std::uint32_t* out_consumed_generation_id = nullptr);
 
-// PR7-R3-02: Synchronizes client text-turn generation admission with transport readiness and send
-// outcome. Checks is_connected_fn() BEFORE allocating/publishing a generation; publishes before
-// send_fn() (preserving publication-before-response ordering); and rolls back both tracker and
-// pipeline if send_fn() fails so no phantom generation strands a prior valid completion.
-bool SendClientTextTurnSynchronized(
-    GeminiTurnCancellationTracker& tracker, GeminiDownlinkPipeline* pipe, std::mutex& tracker_mutex,
-    const std::function<bool()>& is_connected_fn,
-    const std::function<bool(std::uint32_t)>& send_fn,
-    std::uint32_t* out_generation_id = nullptr);
+// PR7-R4 (Option A): Phase C1 is voice-only; client text turns are disabled and never
+// allocate or publish a generation in tracker or pipeline (matches XiaoZhiProvider::sendText()).
+bool AdmitC1ClientTextTurn(GeminiTurnCancellationTracker& tracker, GeminiDownlinkPipeline* pipe,
+                           std::mutex& tracker_mutex);
 
 }  // namespace qubito::ai

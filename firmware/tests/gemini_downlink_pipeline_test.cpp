@@ -1732,14 +1732,14 @@ int main() {
                   "PR7-18i: suppressed/cancelled generation never advances LatestOpenedGenerationId");
         }
 
-        // 18j. PR7-R3-01 (ChatGPT Review 3 §1): Atomic ConsumeReplyPlaybackFinished +
-        //      TryConsumeReplyPlaybackFinished synchronized with SendClientTextTurnSynchronized.
+        // 18j. PR7-R3-01: Atomic ConsumeReplyPlaybackFinished + TryConsumeReplyPlaybackFinished
+        //      synchronized under tracker_mutex against generation opening.
         {
             const std::vector<std::int16_t> frame_60ms(1440, 44);
             auto accept_sink = [](DecodedPcmFrame&) { return SinkWriteResult::kAccepted; };
 
-            // 18j-1. Deterministic check: B opens before consume -> A cannot trigger Listening
-            //        or clear B's opened generation.
+            // 18j-1. Deterministic check: B opens via accepted modelTurn before consume -> A
+            //        cannot trigger Listening or clear B's opened generation.
             {
                 GeminiDownlinkPipeline pipe;
                 GeminiTurnCancellationTracker tracker;
@@ -1756,13 +1756,14 @@ int main() {
                 check(pipe.IsReplyPlaybackFinished(true),
                       "PR7-18j: A is complete and idle before B opens");
 
-                // Concurrent client text turn opens B BEFORE A's consume runs.
+                // Accepted modelTurn opens B BEFORE A's atomic consume runs.
                 std::uint32_t gen_b = 0;
-                check(SendClientTextTurnSynchronized(
-                          tracker, &pipe, tracker_mutex, []() { return true; },
-                          [](std::uint32_t) { return true; }, &gen_b) &&
-                          gen_b == 2,
-                      "PR7-18j: sendText opens B (gen=2)");
+                {
+                    std::lock_guard<std::mutex> lock(tracker_mutex);
+                    check(tracker.OnServerModelTurn(1050, gen_b) && gen_b == 2,
+                          "PR7-18j: modelTurn opens B (gen=2)");
+                    check(pipe.MarkGenerationOpened(gen_b), "PR7-18j: pipeline records B opened");
+                }
 
                 int listening_transitions = 0;
                 std::uint32_t consumed_gen = 0;
@@ -1791,7 +1792,7 @@ int main() {
             }
 
             // 18j-2. Multi-threaded race stress (TSan/ASan): verify strict linearizability
-            //        between TryConsumeReplyPlaybackFinished (A) and SendClientTextTurnSynchronized (B).
+            //        between TryConsumeReplyPlaybackFinished (A) and generation-open (B).
             {
                 bool linearizable_all = true;
                 for (int iter = 0; iter < 50; ++iter) {
@@ -1812,7 +1813,7 @@ int main() {
                     std::atomic<int> transition_count{0};
                     std::atomic<bool> saw_b_open_during_a_transition{false};
 
-                    std::thread downlink_t([&]() {
+                    std::thread consume_t([&]() {
                         while (!go.load(std::memory_order_acquire)) {
                         }
                         TryConsumeReplyPlaybackFinished(
@@ -1825,127 +1826,69 @@ int main() {
                             });
                     });
 
-                    std::thread send_t([&]() {
+                    std::thread open_t([&]() {
                         while (!go.load(std::memory_order_acquire)) {
                         }
-                        SendClientTextTurnSynchronized(
-                            tracker, &pipe, tracker_mutex, []() { return true; },
-                            [](std::uint32_t) { return true; });
+                        std::lock_guard<std::mutex> lock(tracker_mutex);
+                        std::uint32_t gen_b = 0;
+                        if (tracker.OnServerModelTurn(1050, gen_b)) {
+                            pipe.MarkGenerationOpened(gen_b);
+                        }
                     });
 
                     go.store(true, std::memory_order_release);
-                    downlink_t.join();
-                    send_t.join();
+                    consume_t.join();
+                    open_t.join();
 
                     if (saw_b_open_during_a_transition.load() ||
                         pipe.LatestOpenedGenerationId() != 2) {
                         linearizable_all = false;
                         break;
                     }
-                    // If A won the lock first, transition_count == 1 and completion was cleared.
-                    // If B won the lock first, transition_count == 0 and A did NOT transition.
                     if (transition_count.load() == 1 && pipe.IsTurnCompletePending()) {
                         linearizable_all = false;
                         break;
                     }
                 }
                 check(linearizable_all,
-                      "PR7-18j: 50x concurrent consume vs sendText race is strictly linearizable");
+                      "PR7-18j: 50x concurrent consume vs generation-open race is strictly linearizable");
             }
         }
 
-        // 18k. PR7-R3-02 (ChatGPT Review 3 §2): Disconnected socket and failed Send() leave no
-        //      phantom opened generation and never strand prior valid completion; publication
-        //      still occurs before Send() so responses see the generation.
+        // 18k. PR7-R4 (Option A): In Phase C1 (voice-only), sendText() is disabled (returns
+        //      Unsupported) and never allocates/publishes a client generation, so tracker and
+        //      pipeline completion state remain untouched.
         {
             const std::vector<std::int16_t> frame_60ms(1440, 55);
             auto accept_sink = [](DecodedPcmFrame&) { return SinkWriteResult::kAccepted; };
 
-            // 18k-1. Disconnected WebSocket: neither tracker nor pipeline is mutated; A finishes.
-            {
-                GeminiDownlinkPipeline pipe;
-                GeminiTurnCancellationTracker tracker;
-                std::mutex tracker_mutex;
-                check(pipe.InitializeSessionPool(), "PR7-18k-1: init pool");
+            GeminiDownlinkPipeline pipe;
+            GeminiTurnCancellationTracker tracker;
+            std::mutex tracker_mutex;
+            check(pipe.InitializeSessionPool(), "PR7-18k: init pool");
 
-                std::uint32_t gen_a = 0;
-                tracker.OnServerModelTurn(1000, gen_a);
-                pipe.MarkGenerationOpened(gen_a);
-                pipe.PushDecodedFramesWait(gen_a, 24000, frame_60ms);
-                pipe.DrainDecodedToSink(accept_sink, true);
-                tracker.OnServerTerminalEvent(TerminalEventKind::kTurnComplete);
-                pipe.SetTurnCompletePending(true, gen_a);
+            std::uint32_t gen_a = 0;
+            tracker.OnServerModelTurn(1000, gen_a);
+            pipe.MarkGenerationOpened(gen_a);
+            pipe.PushDecodedFramesWait(gen_a, 24000, frame_60ms);
+            pipe.DrainDecodedToSink(accept_sink, true);
+            tracker.OnServerTerminalEvent(TerminalEventKind::kTurnComplete);
+            pipe.SetTurnCompletePending(true, gen_a);
 
-                bool send_invoked = false;
-                const bool ok = SendClientTextTurnSynchronized(
-                    tracker, &pipe, tracker_mutex, []() { return false; },
-                    [&](std::uint32_t) {
-                        send_invoked = true;
-                        return true;
-                    });
-                check(!ok && !send_invoked,
-                      "PR7-18k-1: disconnected socket returns false without calling Send()");
-                check(tracker.active_generation_id() == 1 &&
-                          tracker.state() == GenerationState::kIdle &&
-                          pipe.LatestOpenedGenerationId() == 1,
-                      "PR7-18k-1: disconnected send leaves no phantom generation in tracker or pipeline");
-                std::uint32_t consumed_gen = 0;
-                check(TryConsumeReplyPlaybackFinished(pipe, tracker_mutex, true, nullptr,
-                                                      &consumed_gen) &&
-                          consumed_gen == 1,
-                      "PR7-18k-1: prior valid completion A is not stranded and finishes cleanly");
-            }
+            // Verify C1 admission helper rejects text turns without mutating tracker or pipeline.
+            check(!AdmitC1ClientTextTurn(tracker, &pipe, tracker_mutex),
+                  "PR7-18k: AdmitC1ClientTextTurn returns false (Unsupported in Phase C1)");
+            check(tracker.active_generation_id() == 1 &&
+                      tracker.state() == GenerationState::kIdle &&
+                      pipe.LatestOpenedGenerationId() == 1 && pipe.IsTurnCompletePending() &&
+                      pipe.TurnCompleteGenerationId() == 1,
+                  "PR7-18k: disabled C1 sendText() leaves tracker and pipeline state untouched");
 
-            // 18k-2. Connected socket, Send() fails: B is visible during Send() (ordering),
-            //        then rolled back on failure so A's pending completion is NOT stranded.
-            {
-                GeminiDownlinkPipeline pipe;
-                GeminiTurnCancellationTracker tracker;
-                std::mutex tracker_mutex;
-                check(pipe.InitializeSessionPool(), "PR7-18k-2: init pool");
-
-                std::uint32_t gen_a = 0;
-                tracker.OnServerModelTurn(1000, gen_a);
-                pipe.MarkGenerationOpened(gen_a);
-                pipe.PushDecodedFramesWait(gen_a, 24000, frame_60ms);
-                pipe.DrainDecodedToSink(accept_sink, true);
-                tracker.OnServerTerminalEvent(TerminalEventKind::kTurnComplete);
-                pipe.SetTurnCompletePending(true, gen_a);
-
-                bool visible_during_send = false;
-                bool blocked_a_during_send = false;
-                const bool ok = SendClientTextTurnSynchronized(
-                    tracker, &pipe, tracker_mutex, []() { return true; },
-                    [&](std::uint32_t gen_b) {
-                        visible_during_send =
-                            (gen_b == 2 && pipe.LatestOpenedGenerationId() == 2 &&
-                             tracker.active_generation_id() == 2);
-                        blocked_a_during_send = !pipe.IsReplyPlaybackFinished(true);
-                        return false;  // Simulate transport Send() failure.
-                    });
-                check(!ok && visible_during_send && blocked_a_during_send,
-                      "PR7-18k-2: B was published before Send() and blocked A during in-flight send");
-                check(tracker.active_generation_id() == 1 &&
-                          tracker.state() == GenerationState::kIdle &&
-                          pipe.LatestOpenedGenerationId() == 1,
-                      "PR7-18k-2: failed Send() rolls back phantom generation in tracker & pipeline");
-                check(pipe.IsTurnCompletePending() && pipe.TurnCompleteGenerationId() == 1,
-                      "PR7-18k-2: rollback preserves A's pending completion state");
-
-                std::uint32_t consumed_gen = 0;
-                check(TryConsumeReplyPlaybackFinished(pipe, tracker_mutex, true, nullptr,
-                                                      &consumed_gen) &&
-                          consumed_gen == 1,
-                      "PR7-18k-2: prior valid completion A finishes cleanly after Send() rollback");
-
-                // Next successful send allocates strictly monotonic gen=3 (never reuses failed 2).
-                std::uint32_t gen_c = 0;
-                check(SendClientTextTurnSynchronized(
-                          tracker, &pipe, tracker_mutex, []() { return true; },
-                          [](std::uint32_t) { return true; }, &gen_c) &&
-                          gen_c == 3 && pipe.LatestOpenedGenerationId() == 3,
-                      "PR7-18k-2: subsequent successful send allocates monotonic gen=3");
-            }
+            std::uint32_t consumed_gen = 0;
+            check(TryConsumeReplyPlaybackFinished(pipe, tracker_mutex, true, nullptr,
+                                                  &consumed_gen) &&
+                      consumed_gen == 1 && !pipe.IsTurnCompletePending(),
+                  "PR7-18k: prior valid completion A finishes cleanly without interference");
         }
     }
 

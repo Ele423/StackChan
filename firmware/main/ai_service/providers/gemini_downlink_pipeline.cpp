@@ -51,32 +51,11 @@ std::uint32_t GeminiTurnCancellationTracker::AllocateGenerationId() {
     return id;
 }
 
-std::uint32_t GeminiTurnCancellationTracker::BeginClientGeneration(
-    ClientGenerationRollback* out_rollback) {
-    if (out_rollback != nullptr) {
-        out_rollback->prev_active_generation_id = active_generation_id_;
-        out_rollback->prev_state = state_;
-        out_rollback->prev_suppress_started_ms = suppress_started_ms_;
-    }
+std::uint32_t GeminiTurnCancellationTracker::BeginClientGeneration() {
     active_generation_id_ = AllocateGenerationId();
     state_ = GenerationState::kOpen;
     suppress_started_ms_ = 0;
-    if (out_rollback != nullptr) {
-        out_rollback->generation_id = active_generation_id_;
-    }
     return active_generation_id_;
-}
-
-bool GeminiTurnCancellationTracker::RollbackClientGeneration(
-    const ClientGenerationRollback& rollback) {
-    if (rollback.generation_id == 0 || active_generation_id_ != rollback.generation_id ||
-        state_ != GenerationState::kOpen) {
-        return false;
-    }
-    active_generation_id_ = rollback.prev_active_generation_id;
-    state_ = rollback.prev_state;
-    suppress_started_ms_ = rollback.prev_suppress_started_ms;
-    return true;
 }
 
 bool GeminiTurnCancellationTracker::OnServerModelTurn(std::uint64_t now_ms,
@@ -1085,12 +1064,8 @@ void GeminiDownlinkPipeline::FlushAllAudio() {
     decoded_not_full_cv_.notify_all();
 }
 
-bool GeminiDownlinkPipeline::MarkGenerationOpened(std::uint32_t generation_id,
-                                                  std::uint32_t* out_prev_opened) {
+bool GeminiDownlinkPipeline::MarkGenerationOpened(std::uint32_t generation_id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (out_prev_opened != nullptr) {
-        *out_prev_opened = latest_opened_generation_id_;
-    }
     if (generation_id == 0 || IsGenerationCancelled(generation_id)) {
         return false;
     }
@@ -1099,18 +1074,6 @@ bool GeminiDownlinkPipeline::MarkGenerationOpened(std::uint32_t generation_id,
         return true;
     }
     return false;
-}
-
-bool GeminiDownlinkPipeline::RollbackOpenedGeneration(std::uint32_t generation_id,
-                                                      std::uint32_t prev_opened_generation_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (generation_id == 0 || latest_opened_generation_id_ != generation_id ||
-        latest_decoded_generation_id_ >= generation_id ||
-        (turn_complete_pending_ && turn_complete_generation_id_ >= generation_id)) {
-        return false;
-    }
-    latest_opened_generation_id_ = prev_opened_generation_id;
-    return true;
 }
 
 std::uint32_t GeminiDownlinkPipeline::LatestOpenedGenerationId() const {
@@ -1223,40 +1186,9 @@ bool TryConsumeReplyPlaybackFinished(
     return true;
 }
 
-bool SendClientTextTurnSynchronized(
-    GeminiTurnCancellationTracker& tracker, GeminiDownlinkPipeline* pipe, std::mutex& tracker_mutex,
-    const std::function<bool()>& is_connected_fn,
-    const std::function<bool(std::uint32_t)>& send_fn,
-    std::uint32_t* out_generation_id) {
-    if (!is_connected_fn || !send_fn || !is_connected_fn()) {
-        return false;
-    }
-
-    ClientGenerationRollback rollback;
-    std::uint32_t gen_id = 0;
-    std::uint32_t prev_opened = 0;
-    bool pipe_advanced = false;
-    {
-        std::lock_guard<std::mutex> lock(tracker_mutex);
-        gen_id = tracker.BeginClientGeneration(&rollback);
-        if (pipe != nullptr) {
-            pipe_advanced = pipe->MarkGenerationOpened(gen_id, &prev_opened);
-        }
-    }
-
-    if (!send_fn(gen_id)) {
-        std::lock_guard<std::mutex> lock(tracker_mutex);
-        tracker.RollbackClientGeneration(rollback);
-        if (pipe != nullptr && pipe_advanced) {
-            pipe->RollbackOpenedGeneration(gen_id, prev_opened);
-        }
-        return false;
-    }
-
-    if (out_generation_id != nullptr) {
-        *out_generation_id = gen_id;
-    }
-    return true;
+bool AdmitC1ClientTextTurn(GeminiTurnCancellationTracker& /*tracker*/,
+                           GeminiDownlinkPipeline* /*pipe*/, std::mutex& /*tracker_mutex*/) {
+    return false;
 }
 
 }  // namespace qubito::ai

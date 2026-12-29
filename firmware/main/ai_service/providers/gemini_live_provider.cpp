@@ -413,28 +413,19 @@ AIServiceResult GeminiLiveProvider::sendAudio(const AudioFrame& frame) {
 }
 
 AIServiceResult GeminiLiveProvider::sendText(const std::string& text) {
+    (void)text;
     if (!initialized_.load()) {
         return AIServiceResult::NotInitialized;
     }
-    if (lifecycle_gate_.IsShutdownFaulted() || !session_running_.load()) {
-        return AIServiceResult::InvalidState;
-    }
-    if (text.empty()) {
-        return AIServiceResult::InvalidArgument;
-    }
-
-    // R4-01 / PR7-R2-01 / PR7-R3-02: Confirm WebSocket is connected under ws_mutex_ BEFORE
-    // allocating/publishing the client generation, publish before Send(), and roll back on failure.
-    const std::string payload = BuildGeminiClientTextTurnJson(text);
+    // PR7-R4 (Option A): Text-turn admission is deferred out of Phase C1 (voice-only),
+    // matching XiaoZhiProvider::sendText(). AdmitC1ClientTextTurn() returns false without
+    // allocating or publishing any generation in tracker or pipeline.
     auto pipe = activePipeline();
-    std::lock_guard<std::mutex> ws_lock(ws_mutex_);
-    const bool sent = SendClientTextTurnSynchronized(
-        cancellation_tracker_, pipe.get(), tracker_mutex_,
-        [this]() { return websocket_ && websocket_->IsConnected(); },
-        [this, &payload](std::uint32_t /*gen_id*/) {
-            return websocket_ && websocket_->Send(payload);
-        });
-    return sent ? AIServiceResult::Ok : AIServiceResult::InvalidState;
+    if (!AdmitC1ClientTextTurn(cancellation_tracker_, pipe.get(), tracker_mutex_)) {
+        ESP_LOGW(TAG, "GeminiLiveProvider::sendText() is not enabled in Phase C1 (voice-only)");
+        return AIServiceResult::Unsupported;
+    }
+    return AIServiceResult::Unsupported;
 }
 
 AIServiceResult GeminiLiveProvider::abortConversation() {
@@ -493,7 +484,7 @@ AIServiceCapabilities GeminiLiveProvider::capabilities() const {
     AIServiceCapabilities caps;
     caps.audio_input = true;
     caps.audio_output = true;
-    caps.text_input = true;
+    caps.text_input = false;  // Deferred out of Phase C1 (voice-only).
     caps.text_output = true;
     caps.interruption = true;
     caps.streaming = true;
@@ -1079,8 +1070,8 @@ void GeminiLiveProvider::runDownlinkTask(std::uint32_t session_id) {
         }
 
         // C3-01 / PR7-R3-01: Atomically check, consume turn completion, and transition
-        // Speaking -> Listening under tracker_mutex_ so no concurrent sendText() generation can
-        // open in the gap between check, clear, and state transition.
+        // Speaking -> Listening under tracker_mutex_ so no concurrent generation-open can
+        // interleave between check, clear, and state transition.
         TryConsumeReplyPlaybackFinished(
             *pipe, tracker_mutex_, audio.IsPlaybackIdle(),
             [this, &pending_seq](std::uint32_t /*consumed_gen*/) {
