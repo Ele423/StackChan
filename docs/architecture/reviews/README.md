@@ -213,3 +213,9 @@ These review documents record design and source reviews. They do not, by themsel
 
 - **ChatGPT PR #9 Plan Review 1** — [`review_C1_PR9_ChatGPT_2026-12-30_Review-1.md`](review_C1_PR9_ChatGPT_2026-12-30_Review-1.md)  
   Independent review of the PR #9 implementation and verification plan at `eb0c765`. Approves the four-file scope, first-eligible-16-kHz-frame lazy resampler trigger, bounded host/sanitizer/CI matrix, PR9-02 config-lifetime reduction, and post-merge XiaoZhi/Gemini hardware gates, subject to three pre-implementation clarifications: complete frame/sequence/queue eligibility checks before detached open and revalidate afterward; establish provider-submitter quiescence or an in-flight lifetime barrier before AudioService destruction; and make 16 kHz reporting capability-based while documenting/controlling concurrent resampler opens. **PLAN APPROVED WITH CLARIFICATIONS; no implementation or device operation authorized; C1 device readiness remains WAIT.**
+
+
+## C1 PR #9 implementation review
+
+- **ChatGPT PR #9 Review 2** — [`review_C1_PR9_ChatGPT_2026-12-30_Review-2.md`](review_C1_PR9_ChatGPT_2026-12-30_Review-2.md)  
+  Independent source review of exact PR #9 head `a201207624d2fde8a78d5ebeca17534e40fce230` against locked Plan Revision 2 (`e8e0bef`). Confirms the four-file scope, zero `sdkconfig` changes, exact-head CoreS3 CI success, lazy open-under-lock eligibility contract, cancellation reset, handle lifetime, capability reporting, and startup config lifetime reduction. Records the host-model evidence boundary and keeps post-merge XiaoZhi/Gemini hardware gates open. **APPROVE PR #9 FOR MERGE AS A SOURCE CHANGE; C1 device readiness remains WAIT.**
