@@ -605,9 +605,17 @@ void TestDuplicateAdoptNeverLeaks() {
 void TestConcurrentProducerConsumerAcquireRelease() {
     FaultInjectAllocator::Reset();
     {
+        constexpr std::uint32_t kSessions = 20;
+        constexpr std::uint32_t kTurn1FramesPerSession = 4;
+        constexpr std::uint32_t kTurn2PreCancelFrames = 12;
+        constexpr std::uint32_t kTurn2PostCancelFrames = 8;
+
         MockAudioRouteHarness harness;
         std::atomic<bool> done{false};
-        std::atomic<int> consumed{0};
+        std::mutex progress_mu;
+        std::condition_variable progress_cv;
+        int consumed_turn1 = 0;
+        int consumed_total = 0;
 
         std::thread consumer([&]() {
             while (!done.load()) {
@@ -615,7 +623,12 @@ void TestConcurrentProducerConsumerAcquireRelease() {
                 bool should_output = false;
                 if (harness.ConsumeOnePlayback(out, should_output)) {
                     if (should_output) {
-                        consumed.fetch_add(1);
+                        std::lock_guard<std::mutex> lock(progress_mu);
+                        ++consumed_total;
+                        if (out.turn_id == 1) {
+                            ++consumed_turn1;
+                        }
+                        progress_cv.notify_all();
                     }
                 } else {
                     std::this_thread::yield();
@@ -623,22 +636,81 @@ void TestConcurrentProducerConsumerAcquireRelease() {
             }
         });
 
-        for (std::uint32_t session = 1; session <= 20; ++session) {
+        int accepted_turn1 = 0;
+        int accepted_total = 0;
+        int rejected_total = 0;
+        int rejected_post_cancel = 0;
+        bool all_turn1_drained = true;
+
+        for (std::uint32_t session = 1; session <= kSessions; ++session) {
             std::uint32_t lease = 0;
             Expect(harness.Acquire(session, lease), "PR8-06: concurrent Acquire succeeds");
-            for (std::uint32_t seq = 1; seq <= 25; ++seq) {
+
+            // Phase A (turn 1): submit frames and wait deterministically for the
+            // concurrent consumer thread to output all of them.
+            const int target_turn1 = static_cast<int>(session * kTurn1FramesPerSession);
+            for (std::uint32_t seq = 1; seq <= kTurn1FramesPerSession; ++seq) {
                 harness.PushCapture(session, 1, static_cast<std::int16_t>(seq));
-                harness.SubmitPlayback(lease, session, 1, seq, static_cast<std::int16_t>(seq));
-                if (seq == 12) {
-                    harness.CancelPlayback(lease, session, 1);
+                if (harness.SubmitPlayback(lease, session, 1, seq, static_cast<std::int16_t>(seq))) {
+                    ++accepted_turn1;
+                    ++accepted_total;
+                } else {
+                    ++rejected_total;
                 }
             }
+            {
+                std::unique_lock<std::mutex> lock(progress_mu);
+                const bool drained = progress_cv.wait_for(
+                    lock, std::chrono::seconds(5),
+                    [&]() { return consumed_turn1 >= target_turn1; });
+                if (!drained) {
+                    all_turn1_drained = false;
+                }
+            }
+
+            // Phase B (turn 2): submit frames concurrently, cancel mid-turn, and
+            // confirm post-cancel submissions are deterministically rejected.
+            for (std::uint32_t seq = 1; seq <= kTurn2PreCancelFrames; ++seq) {
+                harness.PushCapture(session, 2, static_cast<std::int16_t>(seq));
+                if (harness.SubmitPlayback(lease, session, 2, seq, static_cast<std::int16_t>(seq))) {
+                    ++accepted_total;
+                } else {
+                    ++rejected_total;
+                }
+            }
+            Expect(harness.CancelPlayback(lease, session, 2),
+                   "PR8-06: concurrent CancelPlayback succeeds");
+            for (std::uint32_t seq = kTurn2PreCancelFrames + 1;
+                 seq <= kTurn2PreCancelFrames + kTurn2PostCancelFrames; ++seq) {
+                if (harness.SubmitPlayback(lease, session, 2, seq, static_cast<std::int16_t>(seq))) {
+                    ++accepted_total;
+                } else {
+                    ++rejected_total;
+                    ++rejected_post_cancel;
+                }
+            }
+
             Expect(harness.Release(lease), "PR8-06: concurrent Release succeeds");
         }
 
         done.store(true);
         consumer.join();
-        Expect(consumed.load() >= 0, "PR8-06: consumer completed cleanly without race");
+
+        const int expected_turn1 = static_cast<int>(kSessions * kTurn1FramesPerSession);
+        const int expected_post_cancel = static_cast<int>(kSessions * kTurn2PostCancelFrames);
+        Expect(all_turn1_drained,
+               "PR8-06: concurrent consumer drained every turn-1 frame before timeout");
+        Expect(accepted_turn1 == expected_turn1,
+               "PR8-06: every turn-1 submission was accepted");
+        Expect(consumed_turn1 == expected_turn1,
+               "PR8-06: concurrent consumer output every accepted turn-1 frame");
+        Expect(accepted_total >= accepted_turn1,
+               "PR8-06: total accepted frames covers turn-1 baseline");
+        Expect(consumed_total >= consumed_turn1 && consumed_total <= accepted_total,
+               "PR8-06: consumed count is bounded between turn-1 baseline and total accepted");
+        Expect(rejected_post_cancel == expected_post_cancel &&
+                   rejected_total >= rejected_post_cancel,
+               "PR8-06: all post-cancel submissions were rejected");
         Expect(FaultInjectAllocator::alloc_calls.load() == 1,
                "PR8-06: concurrent cycles allocated PSRAM exactly once");
         Expect(FaultInjectAllocator::free_calls.load() == 0,
@@ -684,14 +756,25 @@ void TestAlignedAllocationContractAndGuards() {
     Expect(FaultInjectAllocator::last_free_alignment.load() == alignof(MockRouteBuffers),
            "PR8-07: DestroyDetached passes matching alignof(MockRouteBuffers)");
 
-    // 4. DefaultPsramBufferAllocator rejects invalid size, non-power-of-two alignment, and overflow.
+    // 4. DefaultPsramBufferAllocator rejects invalid size, non-power-of-two alignment,
+    // non-multiple sizes, and overflow.
     using DefaultAlloc = qubito::ai::DefaultPsramBufferAllocator;
-    Expect(DefaultAlloc::Allocate(0, 8) == nullptr, "PR8-07: zero-byte alloc rejected");
-    Expect(DefaultAlloc::Allocate(64, 0) == nullptr, "PR8-07: zero alignment rejected");
-    Expect(DefaultAlloc::Allocate(64, 3) == nullptr, "PR8-07: non-power-of-two alignment rejected");
-    Expect(DefaultAlloc::Allocate(64, 6) == nullptr, "PR8-07: alignment=6 rejected");
-    Expect(DefaultAlloc::Allocate(std::numeric_limits<std::size_t>::max(), 8) == nullptr,
+    Expect(!DefaultAlloc::IsValidRequest(0, 8) && DefaultAlloc::Allocate(0, 8) == nullptr,
+           "PR8-07: zero-byte alloc rejected");
+    Expect(!DefaultAlloc::IsValidRequest(64, 0) && DefaultAlloc::Allocate(64, 0) == nullptr,
+           "PR8-07: zero alignment rejected");
+    Expect(!DefaultAlloc::IsValidRequest(64, 3) && DefaultAlloc::Allocate(64, 3) == nullptr,
+           "PR8-07: non-power-of-two alignment rejected");
+    Expect(!DefaultAlloc::IsValidRequest(64, 6) && DefaultAlloc::Allocate(64, 6) == nullptr,
+           "PR8-07: alignment=6 rejected");
+    Expect(!DefaultAlloc::IsValidRequest(65, 8) && DefaultAlloc::Allocate(65, 8) == nullptr,
+           "PR8-07: size not divisible by alignment (65, 8) rejected");
+    Expect(!DefaultAlloc::IsValidRequest(12, 8) && DefaultAlloc::Allocate(12, 8) == nullptr,
+           "PR8-07: size not divisible by alignment (12, 8) rejected");
+    Expect(!DefaultAlloc::IsValidRequest(std::numeric_limits<std::size_t>::max(), 8) &&
+               DefaultAlloc::Allocate(std::numeric_limits<std::size_t>::max(), 8) == nullptr,
            "PR8-07: size + alignment overflow rejected");
+    Expect(DefaultAlloc::IsValidRequest(64, 8), "PR8-07: valid multiple request accepted");
     void* default_ok = DefaultAlloc::Allocate(sizeof(MockRouteBuffers), alignof(MockRouteBuffers));
     Expect(default_ok != nullptr &&
                (reinterpret_cast<std::uintptr_t>(default_ok) % alignof(MockRouteBuffers)) == 0,

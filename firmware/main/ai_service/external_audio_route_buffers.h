@@ -87,6 +87,9 @@ struct DefaultPsramBufferAllocator {
         if ((alignment & (alignment - 1)) != 0) {
             return false;
         }
+        if ((bytes % alignment) != 0) {
+            return false;
+        }
         if (bytes > (std::numeric_limits<std::size_t>::max() - alignment)) {
             return false;
         }
