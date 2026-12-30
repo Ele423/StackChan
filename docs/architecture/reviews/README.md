@@ -232,3 +232,9 @@ These review documents record design and source reviews. They do not, by themsel
 
 - **ChatGPT Review 1** — [`review_C1_PR9_StageA_B2_ChatGPT_2026-12-30_Review-1.md`](review_C1_PR9_StageA_B2_ChatGPT_2026-12-30_Review-1.md)  
   Independent review of the Stage A Frozen B2 fallback diagnostics at `d424ff3`. Accepts the two source-level diagnoses with qualifications: the `EspUdp` 3,072-byte stack request is an internal contiguous allocation requirement, but the exact largest block was not captured at each failed allocation; and the TLS outer-handshake deadline finding does not by itself bound DNS, TCP, HTTP-header waits, or cancellation. Distinguishes verified B2 image integrity/bootability from unproven XiaoZhi voice recovery. Recommends considering PR #9's inactive-slot write only under separate explicit authorization and with the known voice-fallback limitation disclosed; then PR #10 connection-lifecycle hardening, followed by a separate targeted XiaoZhi internal-SRAM headroom PR. **DIAGNOSTIC REPORT ACCEPTED WITH QUALIFICATIONS; Stage B remains unauthorized absent separate owner approval; overall C1 device readiness remains WAIT.**
+
+
+## C1 PR #9 Stage B1 decision recommendation
+
+- **ChatGPT Stage B1 Recommendation** — [`decision_C1_PR9_StageB1_ChatGPT_2026-12-30.md`](decision_C1_PR9_StageB1_ChatGPT_2026-12-30.md)  
+  Recommends **Option 1: authorize Stage B1 only** to write the exact post-merge PR #9 artifact to inactive `ota_0` and verify exact-length readback of both OTA images while leaving Frozen B2 `ota_1` active. Explains why the optional B2 voice baseline and PR #10-first path are not prerequisites, moves upstream TLS/UDP defects to platform maintenance, and makes Stage B2/B3, reboot, slot switch, hardware tests, and all other changes subject to separate explicit authorization. **Recommendation only; does not itself authorize device operations; C1 device readiness remains WAIT.**
