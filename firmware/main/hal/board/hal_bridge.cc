@@ -111,19 +111,37 @@ void xiaozhi_board_init()
     auto& board = Board::GetInstance();
 }
 
+namespace {
+
+struct InitialServiceModeSelection {
+    bool config_loaded = false;
+    bool xiaozhi_selected = false;
+};
+
+InitialServiceModeSelection load_initial_service_mode_selection()
+{
+    qubito::ai::QubitoAIConfig ai_config;
+    InitialServiceModeSelection selection;
+    selection.config_loaded = qubito::ai::LoadQubitoAIConfig(ai_config);
+    selection.xiaozhi_selected =
+        selection.config_loaded && ai_config.active_service == qubito::ai::AIServiceType::XiaoZhi;
+    return selection;
+}
+
+}  // namespace
+
 void start_xiaozhi_app()
 {
     set_xiaozhi_mode(true);
 
     // Initialize and run the existing application. The persisted service
     // choice determines whether XiaoZhi's protocol activation is enabled.
+    // Destroy the temporary QubitoAIConfig and its heap strings before
+    // app.Initialize() and app.Run() (which never returns).
     auto& app = Application::GetInstance();
-    qubito::ai::QubitoAIConfig ai_config;
-    const bool config_loaded = qubito::ai::LoadQubitoAIConfig(ai_config);
-    const bool xiaozhi_selected =
-        config_loaded && ai_config.active_service == qubito::ai::AIServiceType::XiaoZhi;
-    app.SetExternalServiceMode(!xiaozhi_selected);
-    if (!config_loaded) {
+    const auto selection = load_initial_service_mode_selection();
+    app.SetExternalServiceMode(!selection.xiaozhi_selected);
+    if (!selection.config_loaded) {
         ESP_LOGE(_tag, "Could not load Qubito AI Service selection; XiaoZhi protocol disabled");
     }
     app.Initialize();
@@ -141,7 +159,7 @@ void start_xiaozhi_app()
         ESP_LOGE(_tag, "Qubito AI Service is not available for the selected mode: %d",
                  static_cast<int>(service_result));
         const char* alert_msg = "Selected AI service not yet enabled; choose XiaoZhi in Setup";
-        if (!config_loaded) {
+        if (!selection.config_loaded) {
             alert_msg = "AI settings unreadable; open Setup to re-save";
         } else if (service_result == qubito::ai::AIServiceResult::InvalidArgument) {
             alert_msg = "Set Token Issuer URL & Device Token in Setup";
