@@ -174,20 +174,158 @@ using TestSlot = qubito::ai::LazyExternalBufferSlot<MockRouteBuffers, FaultInjec
 static_assert(sizeof(TestSlot) == sizeof(void*),
               "LazyExternalBufferSlot must occupy only one pointer in AudioService");
 
+struct MockResamplerHandle {
+    std::uint32_t src_rate_hz = 0;
+    std::uint32_t dst_rate_hz = 0;
+    std::atomic<bool> alive{true};
+    std::atomic<int> reset_count{0};
+    std::atomic<int> process_count{0};
+};
+
+struct MockResamplerOps {
+    static std::atomic<int> open_calls;
+    static std::atomic<int> close_calls;
+    static std::atomic<int> reset_calls;
+    static std::atomic<int> process_calls;
+    static std::atomic<int> active_opens;
+    static std::atomic<int> max_concurrent_opens;
+    static std::atomic<int> use_after_close_violations;
+    static std::atomic<std::uint32_t> last_src_rate;
+    static std::atomic<std::uint32_t> last_dst_rate;
+    static std::atomic<bool> fail_next;
+    static std::atomic<bool> return_handle_on_error;
+
+    static void ResetStats() {
+        open_calls.store(0);
+        close_calls.store(0);
+        reset_calls.store(0);
+        process_calls.store(0);
+        active_opens.store(0);
+        max_concurrent_opens.store(0);
+        use_after_close_violations.store(0);
+        last_src_rate.store(0);
+        last_dst_rate.store(0);
+        fail_next.store(false);
+        return_handle_on_error.store(false);
+    }
+
+    static int Open(std::uint32_t src_rate_hz,
+                    std::uint32_t dst_rate_hz,
+                    MockResamplerHandle** out) noexcept {
+        const int cur = active_opens.fetch_add(1) + 1;
+        int prev_max = max_concurrent_opens.load();
+        while (cur > prev_max && !max_concurrent_opens.compare_exchange_weak(prev_max, cur)) {
+        }
+        open_calls.fetch_add(1);
+        last_src_rate.store(src_rate_hz);
+        last_dst_rate.store(dst_rate_hz);
+        if (out == nullptr) {
+            active_opens.fetch_sub(1);
+            return -1;
+        }
+        *out = nullptr;
+        if (return_handle_on_error.exchange(false)) {
+            auto* leaked_candidate = new (std::nothrow) MockResamplerHandle();
+            if (leaked_candidate != nullptr) {
+                leaked_candidate->src_rate_hz = src_rate_hz;
+                leaked_candidate->dst_rate_hz = dst_rate_hz;
+                *out = leaked_candidate;
+            }
+            active_opens.fetch_sub(1);
+            return -42;
+        }
+        if (fail_next.exchange(false)) {
+            active_opens.fetch_sub(1);
+            return -12;
+        }
+        auto* h = new (std::nothrow) MockResamplerHandle();
+        if (h == nullptr) {
+            active_opens.fetch_sub(1);
+            return -12;
+        }
+        h->src_rate_hz = src_rate_hz;
+        h->dst_rate_hz = dst_rate_hz;
+        *out = h;
+        active_opens.fetch_sub(1);
+        return 0;
+    }
+
+    static void Close(MockResamplerHandle* handle) noexcept {
+        if (handle == nullptr) {
+            return;
+        }
+        if (!handle->alive.exchange(false)) {
+            use_after_close_violations.fetch_add(1);
+        }
+        close_calls.fetch_add(1);
+        delete handle;
+    }
+
+    static void Reset(MockResamplerHandle* handle) noexcept {
+        if (handle == nullptr || !handle->alive.load()) {
+            use_after_close_violations.fetch_add(1);
+            return;
+        }
+        handle->reset_count.fetch_add(1);
+        reset_calls.fetch_add(1);
+    }
+
+    static void Process(MockResamplerHandle* handle) noexcept {
+        if (handle == nullptr || !handle->alive.load()) {
+            use_after_close_violations.fetch_add(1);
+            return;
+        }
+        handle->process_count.fetch_add(1);
+        process_calls.fetch_add(1);
+    }
+};
+
+std::atomic<int> MockResamplerOps::open_calls{0};
+std::atomic<int> MockResamplerOps::close_calls{0};
+std::atomic<int> MockResamplerOps::reset_calls{0};
+std::atomic<int> MockResamplerOps::process_calls{0};
+std::atomic<int> MockResamplerOps::active_opens{0};
+std::atomic<int> MockResamplerOps::max_concurrent_opens{0};
+std::atomic<int> MockResamplerOps::use_after_close_violations{0};
+std::atomic<std::uint32_t> MockResamplerOps::last_src_rate{0};
+std::atomic<std::uint32_t> MockResamplerOps::last_dst_rate{0};
+std::atomic<bool> MockResamplerOps::fail_next{false};
+std::atomic<bool> MockResamplerOps::return_handle_on_error{false};
+
+using TestResamplerSlot =
+    qubito::ai::LazyExternalResamplerSlot<MockResamplerHandle*, MockResamplerOps>;
+
+static_assert(sizeof(TestResamplerSlot) == sizeof(MockResamplerHandle*),
+              "LazyExternalResamplerSlot must occupy only one handle pointer in AudioService");
+
+enum class MockWriteResult {
+    kAccepted,
+    kWouldBlock,
+    kStaleSession,
+    kUnsupportedFormat,
+    kClosed,
+};
+
 // Minimal harness mirroring AudioService's exact locking & lazy-allocation
 // pattern for host-side lifecycle, cancellation, and concurrency verification.
 class MockAudioRouteHarness {
 public:
-    MockAudioRouteHarness() = default;
+    explicit MockAudioRouteHarness(int native_output_rate_hz = 24000)
+        : native_output_rate_hz_(native_output_rate_hz) {}
     ~MockAudioRouteHarness() {
+        // Caller-quiescence contract: all producer/consumer threads must be
+        // joined before harness destruction begins.
         Stop();
         MockRouteBuffers* to_free = nullptr;
+        MockResamplerHandle* resampler_to_close = nullptr;
         {
             std::unique_lock<std::mutex> lock(queue_mutex_);
             cv_.wait(lock, [this]() { return !output_in_flight_; });
             to_free = slot_.ReleaseForDestructionLocked();
+            resampler_to_close = resampler_.ReleaseForDestructionLocked();
         }
         TestSlot::DestroyDetached(to_free);
+        TestResamplerSlot::CloseDetached(resampler_to_close);
     }
 
     void Stop() {
@@ -197,6 +335,16 @@ public:
         ++playback_generation_;
         ResetStateLocked();
         cv_.notify_all();
+    }
+
+    bool GetSupports16kPlayback() {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        return native_output_rate_hz_ > 0;
+    }
+
+    bool IsResamplerOpen() {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        return resampler_.IsOpenLocked();
     }
 
     bool Acquire(std::uint32_t session_id, std::uint32_t& lease_out) {
@@ -304,25 +452,60 @@ public:
         return true;
     }
 
-    bool SubmitPlayback(std::uint32_t lease_id, std::uint32_t session_id, std::uint32_t turn_id,
-                        std::uint32_t seq, std::int16_t sample) {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        auto* bufs = slot_.GetLocked();
-        if (stopped_.load() || bufs == nullptr || lease_id == 0 || lease_id != route_lease_ ||
-            session_id == 0 || session_id != session_id_ || cancel_all_ ||
-            turn_id == 0 || turn_id <= cancelled_turn_id_) {
-            return false;
+    MockWriteResult SubmitPlaybackEx(std::uint32_t lease_id, std::uint32_t session_id,
+                                     std::uint32_t turn_id, std::uint32_t seq,
+                                     std::uint32_t sample_rate_hz, std::int16_t sample) {
+        if (stopped_.load()) {
+            return MockWriteResult::kClosed;
         }
-        if (playback_turn_id_ != turn_id) {
+        if (native_output_rate_hz_ <= 0) {
+            return MockWriteResult::kUnsupportedFormat;
+        }
+        const auto native_rate = static_cast<std::uint32_t>(native_output_rate_hz_);
+        const bool needs_16k_resample = (sample_rate_hz == 16000 && native_rate != 16000);
+        const bool rate_supported = (sample_rate_hz == native_rate) || (sample_rate_hz == 16000);
+        if (!rate_supported) {
+            return MockWriteResult::kUnsupportedFormat;
+        }
+        if (lease_id == 0 || session_id == 0 || turn_id == 0 || seq == 0) {
+            return MockWriteResult::kStaleSession;
+        }
+
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (stopped_.load()) {
+            return MockWriteResult::kClosed;
+        }
+        auto* bufs = slot_.GetLocked();
+        if (bufs == nullptr || lease_id != route_lease_ || session_id != session_id_ ||
+            cancel_all_ || turn_id <= cancelled_turn_id_) {
+            return MockWriteResult::kStaleSession;
+        }
+
+        const bool turn_changed = (playback_turn_id_ != turn_id);
+        if (turn_changed) {
             if (!bufs->playback_queue.empty() || output_in_flight_) {
-                return false;
+                return MockWriteResult::kWouldBlock;
             }
+        } else if (seq <= last_playback_seq_) {
+            return MockWriteResult::kStaleSession;
+        }
+        if (bufs->playback_queue.full()) {
+            return MockWriteResult::kWouldBlock;
+        }
+
+        if (needs_16k_resample && !resampler_.IsOpenLocked()) {
+            bool opened_now = false;
+            (void)resampler_.EnsureOpenLocked(16000, native_rate, &opened_now);
+            if (!resampler_.IsOpenLocked()) {
+                return MockWriteResult::kUnsupportedFormat;
+            }
+        }
+
+        if (turn_changed) {
             playback_turn_id_ = turn_id;
             last_playback_seq_ = 0;
         }
-        if (seq <= last_playback_seq_ || bufs->playback_queue.full()) {
-            return false;
-        }
+
         TrackedPlaybackFrame f;
         f.pcm.push_back(sample);
         f.route_lease = lease_id;
@@ -330,10 +513,18 @@ public:
         f.session_id = session_id;
         f.turn_id = turn_id;
         f.sequence = seq;
+        f.sample_rate_hz = sample_rate_hz;
         last_playback_seq_ = seq;
         bufs->playback_queue.push_back(std::move(f));
         cv_.notify_all();
-        return true;
+        return MockWriteResult::kAccepted;
+    }
+
+    bool SubmitPlayback(std::uint32_t lease_id, std::uint32_t session_id, std::uint32_t turn_id,
+                        std::uint32_t seq, std::int16_t sample,
+                        std::uint32_t sample_rate_hz = 24000) {
+        return SubmitPlaybackEx(lease_id, session_id, turn_id, seq, sample_rate_hz, sample) ==
+               MockWriteResult::kAccepted;
     }
 
     bool CancelPlayback(std::uint32_t lease_id, std::uint32_t session_id, std::uint32_t turn_id) {
@@ -364,6 +555,9 @@ public:
         cv_.wait(lock, [this]() { return !output_in_flight_; });
         playback_turn_id_ = 0;
         last_playback_seq_ = 0;
+        if (auto* ext_resampler = resampler_.GetLocked()) {
+            MockResamplerOps::Reset(ext_resampler);
+        }
         cv_.notify_all();
         return true;
     }
@@ -386,8 +580,15 @@ public:
         if (!should_output) {
             return true;
         }
+        MockResamplerHandle* ext_resampler = resampler_.GetLocked();
+        const auto native_rate = static_cast<std::uint32_t>(native_output_rate_hz_);
         output_in_flight_ = true;
         lock.unlock();
+        if (out.sample_rate_hz != native_rate) {
+            if (ext_resampler != nullptr) {
+                MockResamplerOps::Process(ext_resampler);
+            }
+        }
         // Simulate I2S OutputData outside audio_queue_mutex_ using only stack-local `out`.
         volatile std::int16_t sink = out.pcm.empty() ? 0 : out.pcm[0];
         (void)sink;
@@ -420,6 +621,16 @@ public:
         return route_lease_;
     }
 
+    std::uint32_t ActivePlaybackTurnId() {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        return playback_turn_id_;
+    }
+
+    std::uint32_t LastPlaybackSeq() {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        return last_playback_seq_;
+    }
+
 private:
     void ResetStateLocked() {
         route_lease_ = 0;
@@ -435,11 +646,13 @@ private:
         }
     }
 
+    int native_output_rate_hz_ = 24000;
     std::mutex control_mutex_;
     std::mutex queue_mutex_;
     std::condition_variable cv_;
     std::atomic<bool> stopped_{false};
     TestSlot slot_;
+    TestResamplerSlot resampler_;
     std::uint32_t next_lease_ = 0;
     std::uint32_t route_lease_ = 0;
     std::uint32_t session_id_ = 0;
@@ -782,6 +995,408 @@ void TestAlignedAllocationContractAndGuards() {
     DefaultAlloc::Deallocate(default_ok, alignof(MockRouteBuffers));
 }
 
+void TestPr9ZeroResamplerOpenOnXiaoZhiAndNative24kPaths() {
+    FaultInjectAllocator::Reset();
+    MockResamplerOps::ResetStats();
+    {
+        // XiaoZhi path (no external route acquired) and invalid native rate check.
+        MockAudioRouteHarness xiaozhi_harness(24000);
+        Expect(xiaozhi_harness.GetSupports16kPlayback(),
+               "PR9-01: supports_16k_playback reports conversion capability before any open");
+        Expect(!xiaozhi_harness.IsResamplerOpen(),
+               "PR9-01: resampler stays closed in XiaoZhi mode");
+        MockAudioRouteHarness invalid_codec_harness(0);
+        Expect(!invalid_codec_harness.GetSupports16kPlayback(),
+               "PR9-01: supports_16k_playback is false when codec rate <= 0");
+
+        // Gemini Live native 24 kHz path across 3 sessions never opens the 16 kHz resampler.
+        MockAudioRouteHarness gemini_harness(24000);
+        for (std::uint32_t session = 1; session <= 3; ++session) {
+            std::uint32_t lease = 0;
+            Expect(gemini_harness.Acquire(session, lease),
+                   "PR9-01: Acquire succeeds on 24 kHz path");
+            for (std::uint32_t seq = 1; seq <= 4; ++seq) {
+                Expect(gemini_harness.SubmitPlaybackEx(lease, session, 1, seq, 24000,
+                                                       static_cast<std::int16_t>(seq)) ==
+                           MockWriteResult::kAccepted,
+                       "PR9-01: 24 kHz native frame accepted");
+                TrackedPlaybackFrame out;
+                bool should_output = false;
+                Expect(gemini_harness.ConsumeOnePlayback(out, should_output) && should_output,
+                       "PR9-01: 24 kHz native frame consumed");
+            }
+            Expect(gemini_harness.Release(lease), "PR9-01: Release succeeds on 24 kHz path");
+        }
+        Expect(!gemini_harness.IsResamplerOpen(),
+               "PR9-01: 24 kHz native Gemini path never opens 16 kHz resampler");
+
+        // 16 kHz native codec also never opens the resampler.
+        MockAudioRouteHarness native16k_harness(16000);
+        std::uint32_t lease16 = 0;
+        Expect(native16k_harness.Acquire(10, lease16), "PR9-01: Acquire on 16 kHz native codec");
+        Expect(native16k_harness.SubmitPlaybackEx(lease16, 10, 1, 1, 16000, 7) ==
+                   MockWriteResult::kAccepted,
+               "PR9-01: 16 kHz frame accepted on 16 kHz native codec");
+        Expect(!native16k_harness.IsResamplerOpen(),
+               "PR9-01: 16 kHz native codec never opens resampler");
+        Expect(native16k_harness.Release(lease16), "PR9-01: Release on 16 kHz native codec");
+    }
+    Expect(MockResamplerOps::open_calls.load() == 0,
+           "PR9-01: zero resampler open calls on XiaoZhi and native-rate paths");
+    Expect(MockResamplerOps::close_calls.load() == 0, "PR9-01: zero resampler close calls");
+    Expect(MockResamplerOps::process_calls.load() == 0, "PR9-01: zero resampler process calls");
+    Expect(MockResamplerOps::use_after_close_violations.load() == 0,
+           "PR9-01: zero use-after-close violations");
+}
+
+void TestPr9FirstEligible16kFrameOpensOnceAndConverts() {
+    FaultInjectAllocator::Reset();
+    MockResamplerOps::ResetStats();
+    {
+        MockAudioRouteHarness harness(24000);
+        std::uint32_t lease = 0;
+        Expect(harness.Acquire(1, lease), "PR9-02: Acquire succeeds");
+        Expect(!harness.IsResamplerOpen(), "PR9-02: Acquire alone does not open resampler");
+        Expect(harness.SubmitPlaybackEx(lease, 1, 1, 1, 16000, 42) == MockWriteResult::kAccepted,
+               "PR9-02: first eligible 16 kHz frame accepted");
+        Expect(harness.IsResamplerOpen(), "PR9-02: resampler opened on first 16 kHz frame");
+        Expect(MockResamplerOps::open_calls.load() == 1, "PR9-02: exactly one open call");
+        Expect(MockResamplerOps::last_src_rate.load() == 16000 &&
+                   MockResamplerOps::last_dst_rate.load() == 24000,
+               "PR9-02: resampler opened for 16000 -> 24000 Hz");
+        TrackedPlaybackFrame out;
+        bool should_output = false;
+        Expect(harness.ConsumeOnePlayback(out, should_output) && should_output,
+               "PR9-02: 16 kHz frame consumed");
+        Expect(MockResamplerOps::process_calls.load() == 1,
+               "PR9-02: resampler process called once");
+        Expect(harness.Release(lease), "PR9-02: Release succeeds");
+        Expect(harness.IsResamplerOpen(), "PR9-02: resampler retained across route release");
+        Expect(MockResamplerOps::close_calls.load() == 0, "PR9-02: not closed before teardown");
+    }
+    Expect(MockResamplerOps::close_calls.load() == 1,
+           "PR9-02: resampler closed once on AudioService teardown");
+    Expect(MockResamplerOps::use_after_close_violations.load() == 0,
+           "PR9-02: zero use-after-close violations");
+
+    // Direct slot safety check: if Ops::Open returns non-zero with a non-null handle,
+    // EnsureOpenLocked closes it defensively and leaves the slot closed.
+    MockResamplerOps::ResetStats();
+    {
+        TestResamplerSlot slot;
+        MockResamplerOps::return_handle_on_error.store(true);
+        bool opened_now = true;
+        const int err = slot.EnsureOpenLocked(16000, 24000, &opened_now);
+        Expect(err == -42 && !opened_now && !slot.IsOpenLocked(),
+               "PR9-02: non-zero Open returning handle fails closed without retaining");
+        Expect(MockResamplerOps::close_calls.load() == 1,
+               "PR9-02: defensive close freed candidate handle on Open error");
+    }
+}
+
+void TestPr9ReuseAcross16kFramesAndRepeatedLeases() {
+    FaultInjectAllocator::Reset();
+    MockResamplerOps::ResetStats();
+    {
+        MockAudioRouteHarness harness(24000);
+        for (std::uint32_t session = 1; session <= 10; ++session) {
+            std::uint32_t lease = 0;
+            Expect(harness.Acquire(session, lease), "PR9-03: repeated Acquire succeeds");
+            for (std::uint32_t seq = 1; seq <= 3; ++seq) {
+                Expect(harness.SubmitPlaybackEx(lease, session, 1, seq, 16000,
+                                                static_cast<std::int16_t>(seq)) ==
+                           MockWriteResult::kAccepted,
+                       "PR9-03: 16 kHz frame accepted");
+                TrackedPlaybackFrame out;
+                bool should_output = false;
+                Expect(harness.ConsumeOnePlayback(out, should_output) && should_output,
+                       "PR9-03: 16 kHz frame consumed");
+            }
+            Expect(harness.Release(lease), "PR9-03: repeated Release succeeds");
+        }
+        Expect(MockResamplerOps::open_calls.load() == 1,
+               "PR9-03: single resampler open across 10 sessions / 30 frames");
+        Expect(MockResamplerOps::process_calls.load() == 30,
+               "PR9-03: all 30 16 kHz frames processed");
+        Expect(MockResamplerOps::close_calls.load() == 0,
+               "PR9-03: zero closes across route releases");
+    }
+    Expect(MockResamplerOps::close_calls.load() == 1, "PR9-03: single close on teardown");
+    Expect(MockResamplerOps::use_after_close_violations.load() == 0,
+           "PR9-03: zero use-after-close violations");
+}
+
+void TestPr9PreOpenEligibilityAndFailClosedRecovery() {
+    FaultInjectAllocator::Reset();
+    MockResamplerOps::ResetStats();
+    {
+        MockAudioRouteHarness harness(24000);
+
+        // 1. Unleased submit must not open resampler.
+        Expect(harness.SubmitPlaybackEx(1, 1, 1, 1, 16000, 1) == MockWriteResult::kStaleSession,
+               "PR9-04: unleased 16 kHz submit rejected");
+        Expect(MockResamplerOps::open_calls.load() == 0,
+               "PR9-04: unleased submit does not open resampler");
+
+        std::uint32_t lease = 0;
+        Expect(harness.Acquire(10, lease), "PR9-04: Acquire succeeds");
+
+        // 2. Zero IDs, wrong lease/session, and unsupported sample rate must not open resampler.
+        Expect(harness.SubmitPlaybackEx(0, 10, 1, 1, 16000, 1) == MockWriteResult::kStaleSession,
+               "PR9-04: zero lease rejected");
+        Expect(harness.SubmitPlaybackEx(lease + 1, 10, 1, 1, 16000, 1) ==
+                   MockWriteResult::kStaleSession,
+               "PR9-04: wrong lease rejected");
+        Expect(harness.SubmitPlaybackEx(lease, 99, 1, 1, 16000, 1) ==
+                   MockWriteResult::kStaleSession,
+               "PR9-04: wrong session rejected");
+        Expect(harness.SubmitPlaybackEx(lease, 10, 1, 1, 48000, 1) ==
+                   MockWriteResult::kUnsupportedFormat,
+               "PR9-04: 48 kHz unsupported rate rejected");
+        Expect(MockResamplerOps::open_calls.load() == 0,
+               "PR9-04: invalid ID/format submits do not open resampler");
+
+        // 3. Prime turn 1 with 24 kHz frames (resampler stays closed) to test sequence,
+        // turn-transition kWouldBlock, and queue-full kWouldBlock BEFORE resampler open.
+        Expect(harness.SubmitPlaybackEx(lease, 10, 1, 2, 24000, 1) == MockWriteResult::kAccepted,
+               "PR9-04: 24 kHz seq=2 accepted");
+        Expect(harness.SubmitPlaybackEx(lease, 10, 1, 2, 16000, 1) ==
+                   MockWriteResult::kStaleSession,
+               "PR9-04: duplicate seq=2 16 kHz rejected before open");
+        Expect(harness.SubmitPlaybackEx(lease, 10, 1, 1, 16000, 1) ==
+                   MockWriteResult::kStaleSession,
+               "PR9-04: out-of-order seq=1 16 kHz rejected before open");
+        Expect(harness.SubmitPlaybackEx(lease, 10, 2, 1, 16000, 1) == MockWriteResult::kWouldBlock,
+               "PR9-04: turn transition with non-empty queue returns kWouldBlock before open");
+        for (std::uint32_t seq = 3; seq <= 17; ++seq) {
+            Expect(harness.SubmitPlaybackEx(lease, 10, 1, seq, 24000, 1) ==
+                       MockWriteResult::kAccepted,
+                   "PR9-04: fill remaining 15 slots of 16-entry playback queue with 24 kHz");
+        }
+        Expect(harness.SubmitPlaybackEx(lease, 10, 1, 18, 16000, 1) ==
+                   MockWriteResult::kWouldBlock,
+               "PR9-04: full queue returns kWouldBlock before open");
+        Expect(MockResamplerOps::open_calls.load() == 0,
+               "PR9-04: sequence/turn-change/full-queue rejections never open resampler");
+
+        // 4. Cancelled turn must not open resampler.
+        Expect(harness.CancelPlayback(lease, 10, 1), "PR9-04: cancel turn 1");
+        Expect(harness.SubmitPlaybackEx(lease, 10, 1, 1, 16000, 1) ==
+                   MockWriteResult::kStaleSession,
+               "PR9-04: cancelled turn 1 rejected before open");
+        Expect(MockResamplerOps::open_calls.load() == 0,
+               "PR9-04: cancelled turn never opens resampler");
+        Expect(MockResamplerOps::reset_calls.load() == 0,
+               "PR9-04: cancel before any open does not call reset");
+
+        // 5. Simulated open failure on new turn 3: fail closed, mutate ZERO turn/seq state,
+        // and recover cleanly when open later succeeds.
+        const std::uint32_t turn_before = harness.ActivePlaybackTurnId();
+        const std::uint32_t seq_before = harness.LastPlaybackSeq();
+        MockResamplerOps::fail_next.store(true);
+        Expect(harness.SubmitPlaybackEx(lease, 10, 3, 1, 16000, 99) ==
+                   MockWriteResult::kUnsupportedFormat,
+               "PR9-04: simulated open failure returns kUnsupportedFormat");
+        Expect(!harness.IsResamplerOpen(), "PR9-04: slot stays closed after open failure");
+        Expect(harness.ActivePlaybackTurnId() == turn_before &&
+                   harness.LastPlaybackSeq() == seq_before,
+               "PR9-04: open failure mutates zero turn/sequence state");
+        Expect(MockResamplerOps::open_calls.load() == 1,
+               "PR9-04: failed open counted as one attempt");
+
+        // Retry exact same turn/seq now that allocation succeeds.
+        Expect(harness.SubmitPlaybackEx(lease, 10, 3, 1, 16000, 99) == MockWriteResult::kAccepted,
+               "PR9-04: retry after open recovery succeeds");
+        Expect(harness.IsResamplerOpen(), "PR9-04: resampler open after recovery");
+        Expect(MockResamplerOps::open_calls.load() == 2,
+               "PR9-04: second attempt succeeded");
+        TrackedPlaybackFrame out;
+        bool should_output = false;
+        Expect(harness.ConsumeOnePlayback(out, should_output) && should_output,
+               "PR9-04: recovered 16 kHz frame consumed");
+        Expect(MockResamplerOps::process_calls.load() == 1,
+               "PR9-04: recovered frame processed");
+
+        // 6. Post-stop submission returns kClosed and never re-opens.
+        MockAudioRouteHarness stopped_harness(24000);
+        std::uint32_t stopped_lease = 0;
+        Expect(stopped_harness.Acquire(20, stopped_lease), "PR9-04: Acquire before Stop");
+        stopped_harness.Stop();
+        Expect(stopped_harness.SubmitPlaybackEx(stopped_lease, 20, 1, 1, 16000, 1) ==
+                   MockWriteResult::kClosed,
+               "PR9-04: post-stop 16 kHz submit returns kClosed");
+        Expect(!stopped_harness.IsResamplerOpen(),
+               "PR9-04: post-stop submit never opens resampler");
+        Expect(MockResamplerOps::open_calls.load() == 2,
+               "PR9-04: post-stop submit added zero open calls");
+    }
+    Expect(MockResamplerOps::close_calls.load() == 1, "PR9-04: single close on teardown");
+    Expect(MockResamplerOps::use_after_close_violations.load() == 0,
+           "PR9-04: zero use-after-close violations");
+}
+
+void TestPr9CancelResetsResamplerWithoutClosing() {
+    FaultInjectAllocator::Reset();
+    MockResamplerOps::ResetStats();
+    {
+        MockAudioRouteHarness harness(24000);
+        std::uint32_t lease = 0;
+        Expect(harness.Acquire(1, lease), "PR9-05: Acquire succeeds");
+        Expect(harness.SubmitPlaybackEx(lease, 1, 1, 1, 16000, 10) == MockWriteResult::kAccepted,
+               "PR9-05: turn 1 16 kHz frame accepted");
+        TrackedPlaybackFrame out;
+        bool should_output = false;
+        Expect(harness.ConsumeOnePlayback(out, should_output) && should_output,
+               "PR9-05: turn 1 16 kHz frame consumed");
+        Expect(MockResamplerOps::open_calls.load() == 1, "PR9-05: opened once");
+        Expect(MockResamplerOps::reset_calls.load() == 0, "PR9-05: no reset before cancel");
+
+        // Cancel turn 1: must reset resampler WITHOUT closing it.
+        Expect(harness.CancelPlayback(lease, 1, 1), "PR9-05: CancelPlayback succeeds");
+        Expect(MockResamplerOps::reset_calls.load() == 1,
+               "PR9-05: CancelPlayback called resampler reset");
+        Expect(MockResamplerOps::close_calls.load() == 0,
+               "PR9-05: CancelPlayback did not close resampler");
+        Expect(harness.IsResamplerOpen(), "PR9-05: resampler remains open after cancel");
+
+        // Turn 2 reuses the exact same resampler without reopening.
+        Expect(harness.SubmitPlaybackEx(lease, 1, 2, 1, 16000, 20) == MockWriteResult::kAccepted,
+               "PR9-05: turn 2 16 kHz frame accepted");
+        Expect(harness.ConsumeOnePlayback(out, should_output) && should_output,
+               "PR9-05: turn 2 16 kHz frame consumed");
+        Expect(MockResamplerOps::open_calls.load() == 1,
+               "PR9-05: turn 2 reused existing resampler handle");
+        Expect(MockResamplerOps::process_calls.load() == 2,
+               "PR9-05: both turns processed");
+        Expect(harness.Release(lease), "PR9-05: Release succeeds");
+        Expect(MockResamplerOps::reset_calls.load() == 2,
+               "PR9-05: Release's CancelPlayback(0) also reset resampler");
+        Expect(MockResamplerOps::close_calls.load() == 0,
+               "PR9-05: Release did not close resampler");
+    }
+    Expect(MockResamplerOps::close_calls.load() == 1, "PR9-05: single close on teardown");
+    Expect(MockResamplerOps::use_after_close_violations.load() == 0,
+           "PR9-05: zero use-after-close violations");
+}
+
+void TestPr9ConcurrentSubmitOutputCancelAndQuiescedTeardown() {
+    FaultInjectAllocator::Reset();
+    MockResamplerOps::ResetStats();
+    {
+        MockAudioRouteHarness harness(24000);
+        std::atomic<bool> done{false};
+        std::mutex progress_mu;
+        std::condition_variable progress_cv;
+        int consumed_16k = 0;
+        int consumed_24k = 0;
+
+        std::thread consumer([&]() {
+            while (!done.load()) {
+                TrackedPlaybackFrame out;
+                bool should_output = false;
+                if (harness.ConsumeOnePlayback(out, should_output)) {
+                    if (should_output) {
+                        std::lock_guard<std::mutex> lock(progress_mu);
+                        if (out.sample_rate_hz == 16000) {
+                            ++consumed_16k;
+                        } else {
+                            ++consumed_24k;
+                        }
+                        progress_cv.notify_all();
+                    }
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+        });
+
+        constexpr std::uint32_t kSessions = 6;
+        bool all_turn2_drained = true;
+        for (std::uint32_t session = 1; session <= kSessions; ++session) {
+            std::uint32_t lease = 0;
+            Expect(harness.Acquire(session, lease), "PR9-06: Acquire succeeds");
+
+            // Phase A (turn 1): concurrent submitters racing on the same route with
+            // 16 kHz and 24 kHz frames prove EnsureOpenLocked serializes Ops::Open
+            // under audio_queue_mutex_.
+            std::atomic<bool> start_go{false};
+            std::atomic<std::uint32_t> next_seq{1};
+            auto submitter_fn = [&](std::uint32_t rate_hz) {
+                while (!start_go.load()) {
+                    std::this_thread::yield();
+                }
+                for (int i = 0; i < 40; ++i) {
+                    const std::uint32_t seq = next_seq.fetch_add(1);
+                    (void)harness.SubmitPlaybackEx(lease, session, 1, seq, rate_hz,
+                                                   static_cast<std::int16_t>(seq));
+                    if ((i % 10) == 0) {
+                        std::this_thread::yield();
+                    }
+                }
+            };
+
+            std::thread p1(submitter_fn, 16000);
+            std::thread p2(submitter_fn, 16000);
+            std::thread p3(submitter_fn, 24000);
+            start_go.store(true);
+            p1.join();
+            p2.join();
+            p3.join();
+
+            Expect(harness.CancelPlayback(lease, session, 1),
+                   "PR9-06: CancelPlayback resets resampler cleanly");
+
+            // Phase B (turn 2): submit one deterministic 16 kHz frame and wait for the
+            // concurrent consumer to process it, guaranteeing open + process coverage.
+            int target_16k = 0;
+            {
+                std::lock_guard<std::mutex> lock(progress_mu);
+                target_16k = consumed_16k + 1;
+            }
+            Expect(harness.SubmitPlaybackEx(lease, session, 2, 1, 16000,
+                                            static_cast<std::int16_t>(session)) ==
+                       MockWriteResult::kAccepted,
+                   "PR9-06: deterministic turn-2 16 kHz frame accepted");
+            {
+                std::unique_lock<std::mutex> lock(progress_mu);
+                if (!progress_cv.wait_for(lock, std::chrono::seconds(5),
+                                          [&]() { return consumed_16k >= target_16k; })) {
+                    all_turn2_drained = false;
+                }
+            }
+
+            Expect(harness.Release(lease), "PR9-06: Release succeeds");
+        }
+
+        // Caller-quiescence contract: join consumer BEFORE harness destruction begins.
+        done.store(true);
+        consumer.join();
+
+        Expect(all_turn2_drained,
+               "PR9-06: concurrent consumer processed every deterministic 16 kHz frame");
+        Expect(MockResamplerOps::open_calls.load() == 1,
+               "PR9-06: concurrent 16 kHz submitters opened resampler exactly once");
+        Expect(MockResamplerOps::max_concurrent_opens.load() == 1,
+               "PR9-06: Ops::Open was strictly serialized (max_concurrent_opens == 1)");
+        Expect(MockResamplerOps::process_calls.load() >= static_cast<int>(kSessions),
+               "PR9-06: resampler processed all deterministic 16 kHz frames");
+        Expect(MockResamplerOps::reset_calls.load() >= static_cast<int>(kSessions),
+               "PR9-06: cancel/release reset resampler across sessions");
+        Expect(MockResamplerOps::close_calls.load() == 0,
+               "PR9-06: zero closes while harness alive");
+        Expect(consumed_16k >= static_cast<int>(kSessions) && consumed_24k >= 0,
+               "PR9-06: mixed consumer counters valid");
+    }
+    Expect(MockResamplerOps::close_calls.load() == 1,
+           "PR9-06: single close after caller-quiesced teardown");
+    Expect(MockResamplerOps::use_after_close_violations.load() == 0,
+           "PR9-06: zero use-after-close violations");
+    Expect(FaultInjectAllocator::free_calls.load() == 1,
+           "PR9-06: single PSRAM buffer free on teardown");
+    Expect(TrackedPlaybackFrame::live_instances.load() == 0,
+           "PR9-06: zero leaked playback frames");
+}
+
 }  // namespace
 
 int main() {
@@ -792,6 +1407,12 @@ int main() {
     TestDuplicateAdoptNeverLeaks();
     TestConcurrentProducerConsumerAcquireRelease();
     TestAlignedAllocationContractAndGuards();
+    TestPr9ZeroResamplerOpenOnXiaoZhiAndNative24kPaths();
+    TestPr9FirstEligible16kFrameOpensOnceAndConverts();
+    TestPr9ReuseAcross16kFramesAndRepeatedLeases();
+    TestPr9PreOpenEligibilityAndFailClosedRecovery();
+    TestPr9CancelResetsResamplerWithoutClosing();
+    TestPr9ConcurrentSubmitOutputCancelAndQuiescedTeardown();
 
     if (g_failures == 0) {
         std::cout << "external_audio_route_test: ALL PASSED\n";

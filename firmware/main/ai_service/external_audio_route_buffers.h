@@ -7,6 +7,7 @@
 #include <limits>
 #include <new>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 #ifdef ESP_PLATFORM
@@ -214,6 +215,87 @@ public:
 
 private:
     BuffersT* buffers_ = nullptr;
+};
+
+// Header-only, zero-overhead lazy handle slot for AudioService's optional
+// 16 kHz -> native external PCM output resampler (PR9-01).
+//
+// Ownership and locking contract (all *Locked methods require audio_queue_mutex_):
+//   - Remains null until the first eligible 16 kHz external playback frame
+//     requiring conversion calls EnsureOpenLocked() under audio_queue_mutex_,
+//     strictly serializing Ops::Open() with zero extra mutexes and zero .bss
+//     growth (sizeof(LazyExternalResamplerSlot) == sizeof(HandleT)).
+//   - Retained across external route release/reacquisition so AudioOutputTask
+//     and CancelExternalPlayback never race handle destruction.
+//   - AudioService::~AudioService() detaches the handle under audio_queue_mutex_
+//     after service_stopped_ and !output_in_flight_, then closes it outside the
+//     lock via CloseDetached(). External submitters must be quiesced before
+//     AudioService destruction begins (caller-quiescence contract).
+template <typename HandleT, typename Ops>
+class LazyExternalResamplerSlot {
+    static_assert(std::is_pointer_v<HandleT>,
+                  "LazyExternalResamplerSlot requires a pointer handle type");
+
+public:
+    LazyExternalResamplerSlot() noexcept = default;
+    LazyExternalResamplerSlot(const LazyExternalResamplerSlot&) = delete;
+    LazyExternalResamplerSlot& operator=(const LazyExternalResamplerSlot&) = delete;
+    LazyExternalResamplerSlot(LazyExternalResamplerSlot&&) = delete;
+    LazyExternalResamplerSlot& operator=(LazyExternalResamplerSlot&&) = delete;
+
+    ~LazyExternalResamplerSlot() noexcept {
+        if (handle_ != nullptr) {
+            CloseDetached(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+    // Opens the resampler once while the caller holds audio_queue_mutex_.
+    // Returns 0 on success (or if already open); on failure leaves handle_
+    // null, sets *opened_now = false, and returns a non-zero error code.
+    int EnsureOpenLocked(std::uint32_t src_rate_hz,
+                         std::uint32_t dst_rate_hz,
+                         bool* opened_now = nullptr) noexcept {
+        if (opened_now != nullptr) {
+            *opened_now = false;
+        }
+        if (handle_ != nullptr) {
+            return 0;
+        }
+        HandleT created = nullptr;
+        const int err = Ops::Open(src_rate_hz, dst_rate_hz, &created);
+        if (err == 0 && created != nullptr) {
+            handle_ = created;
+            if (opened_now != nullptr) {
+                *opened_now = true;
+            }
+            return 0;
+        }
+        if (created != nullptr) {
+            Ops::Close(created);
+        }
+        return err != 0 ? err : -1;
+    }
+
+    HandleT GetLocked() const noexcept { return handle_; }
+    bool IsOpenLocked() const noexcept { return handle_ != nullptr; }
+
+    // Detaches the owned handle under audio_queue_mutex_ so CloseDetached()
+    // can run outside the lock during ~AudioService().
+    [[nodiscard]] HandleT ReleaseForDestructionLocked() noexcept {
+        HandleT detached = handle_;
+        handle_ = nullptr;
+        return detached;
+    }
+
+    static void CloseDetached(HandleT handle) noexcept {
+        if (handle != nullptr) {
+            Ops::Close(handle);
+        }
+    }
+
+private:
+    HandleT handle_ = nullptr;
 };
 
 // Pure playback-frame validity check shared by AudioService::AudioOutputTask()

@@ -1,47 +1,62 @@
 diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
-index 7f7582b5..eabb1b67 100644
+index 7f7582b5..dba16862 100644
 --- a/main/audio/audio_service.cc
 +++ b/main/audio/audio_service.cc
-@@ -28,6 +28,15 @@
+@@ -25,9 +25,47 @@
+ 
+ #define TAG "AudioService"
+ 
++int AudioService::ExternalOutputResamplerOps::Open(uint32_t src_rate_hz,
++                                                   uint32_t dst_rate_hz,
++                                                   esp_ae_rate_cvt_handle_t* out) noexcept {
++    if (out == nullptr) {
++        return -1;
++    }
++    *out = nullptr;
++    esp_ae_rate_cvt_cfg_t cfg = RATE_CVT_CFG(src_rate_hz, dst_rate_hz, ESP_AUDIO_MONO);
++    const auto ret = esp_ae_rate_cvt_open(&cfg, out);
++    if (ret == ESP_AE_ERR_OK) {
++        return 0;
++    }
++    return static_cast<int>(ret) != 0 ? static_cast<int>(ret) : -1;
++}
++
++void AudioService::ExternalOutputResamplerOps::Close(esp_ae_rate_cvt_handle_t handle) noexcept {
++    if (handle != nullptr) {
++        esp_ae_rate_cvt_close(handle);
++    }
++}
++
  AudioService::AudioService() { event_group_ = xEventGroupCreate(); }
  
  AudioService::~AudioService() {
++    // Caller-quiescence contract: external providers must stop and quiesce
++    // submitters before AudioService destruction begins. This barrier
++    // synchronizes against AudioOutputTask before detaching lazy resources.
 +    service_stopped_.store(true);
 +    ExternalAudioRouteBuffers* to_free = nullptr;
++    esp_ae_rate_cvt_handle_t resampler_to_close = nullptr;
 +    {
 +        std::unique_lock<std::mutex> lock(audio_queue_mutex_);
 +        audio_queue_cv_.notify_all();
 +        audio_queue_cv_.wait(lock, [this]() { return !output_in_flight_; });
 +        to_free = external_buffers_.ReleaseForDestructionLocked();
++        resampler_to_close = external_output_resampler_.ReleaseForDestructionLocked();
 +    }
 +    qubito::ai::LazyExternalBufferSlot<ExternalAudioRouteBuffers>::DestroyDetached(to_free);
++    qubito::ai::LazyExternalResamplerSlot<esp_ae_rate_cvt_handle_t,
++                                          ExternalOutputResamplerOps>::CloseDetached(
++        resampler_to_close);
      if (event_group_ != nullptr) {
          vEventGroupDelete(event_group_);
      }
-@@ -43,6 +52,9 @@ AudioService::~AudioService() {
-     if (output_resampler_ != nullptr) {
-         esp_ae_rate_cvt_close(output_resampler_);
-     }
-+    if (external_output_resampler_ != nullptr) {
-+        esp_ae_rate_cvt_close(external_output_resampler_);
-+    }
- }
- 
- void AudioService::Initialize(AudioCodec* codec) {
-@@ -79,12 +91,35 @@ void AudioService::Initialize(AudioCodec* codec) {
+@@ -79,12 +117,28 @@ void AudioService::Initialize(AudioCodec* codec) {
          }
      }
  
-+    // Optional 16 kHz -> native codec rate resampler for external providers that output 16 kHz PCM.
-+    // Providers outputting at codec->output_sample_rate() (e.g., 24 kHz on CoreS3) play directly.
-+    if (codec->output_sample_rate() != 16000) {
-+        esp_ae_rate_cvt_cfg_t external_output_cfg =
-+            RATE_CVT_CFG(16000, codec->output_sample_rate(), ESP_AUDIO_MONO);
-+        auto external_ret = esp_ae_rate_cvt_open(&external_output_cfg, &external_output_resampler_);
-+        if (external_output_resampler_ == nullptr) {
-+            ESP_LOGE(TAG, "Failed to create external PCM output resampler: %d", external_ret);
-+        }
-+    }
++    // Optional 16 kHz -> native codec rate resampler for external providers is opened
++    // lazily in SubmitExternalPcm() on the first eligible 16 kHz playback frame when
++    // codec->output_sample_rate() != 16000 (never opened for XiaoZhi or native 24 kHz).
 +
  #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
      audio_engine_ = std::make_unique<AfeAudioEngine>();
@@ -64,7 +79,7 @@ index 7f7582b5..eabb1b67 100644
          PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
      });
      audio_engine_->OnVadStateChange([this](bool speaking) {
-@@ -115,10 +150,17 @@ void AudioService::Initialize(AudioCodec* codec) {
+@@ -115,10 +169,17 @@ void AudioService::Initialize(AudioCodec* codec) {
  }
  
  void AudioService::Start() {
@@ -83,7 +98,7 @@ index 7f7582b5..eabb1b67 100644
  
      esp_timer_start_periodic(audio_power_timer_, 1000000);
  
-@@ -161,25 +203,42 @@ void AudioService::Start() {
+@@ -161,25 +222,42 @@ void AudioService::Start() {
  #endif
  
      /* Start the opus codec task */
@@ -129,7 +144,7 @@ index 7f7582b5..eabb1b67 100644
          audio_encode_queue_.clear();
          audio_decode_queue_.clear();
          audio_playback_queue_.clear();
-@@ -187,6 +246,8 @@ void AudioService::Stop() {
+@@ -187,6 +265,8 @@ void AudioService::Stop() {
          notify_drained = MarkPlaybackDrainedLocked();
          audio_queue_cv_.notify_all();
      }
@@ -138,7 +153,7 @@ index 7f7582b5..eabb1b67 100644
      if (notify_drained && callbacks_.on_playback_drained) {
          callbacks_.on_playback_drained();
      }
-@@ -242,7 +303,8 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
+@@ -242,7 +322,8 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
  void AudioService::AudioInputTask() {
      constexpr EventBits_t kAudioInputActiveBits = AS_EVENT_AUDIO_TESTING_RUNNING |
                                                    AS_EVENT_WAKE_WORD_RUNNING |
@@ -148,7 +163,7 @@ index 7f7582b5..eabb1b67 100644
  
      while (true) {
          EventBits_t bits = xEventGroupWaitBits(
-@@ -278,6 +340,61 @@ void AudioService::AudioInputTask() {
+@@ -278,6 +359,61 @@ void AudioService::AudioInputTask() {
              continue;
          }
  
@@ -210,7 +225,7 @@ index 7f7582b5..eabb1b67 100644
          /* Used for audio testing in NetworkConfiguring mode by clicking the BOOT button */
          if (bits & AS_EVENT_AUDIO_TESTING_RUNNING) {
              bool testing_queue_full = false;
-@@ -293,6 +410,9 @@ void AudioService::AudioInputTask() {
+@@ -293,6 +429,9 @@ void AudioService::AudioInputTask() {
              std::vector<int16_t> data;
              int samples = OPUS_FRAME_DURATION_MS * 16000 / 1000;
              if (ReadAudioData(data, 16000, samples)) {
@@ -220,7 +235,7 @@ index 7f7582b5..eabb1b67 100644
                  // If input channels is 2, we need to fetch the left channel data
                  if (codec_->input_channels() == 2) {
                      auto mono_data = std::vector<int16_t>(data.size() / 2);
-@@ -311,6 +431,9 @@ void AudioService::AudioInputTask() {
+@@ -311,6 +450,9 @@ void AudioService::AudioInputTask() {
              int samples = 160;  // 10ms
              std::vector<int16_t> data;
              if (ReadAudioData(data, 16000, samples)) {
@@ -230,7 +245,7 @@ index 7f7582b5..eabb1b67 100644
                  audio_engine_->Feed(std::move(data));
                  continue;
              }
-@@ -326,14 +449,46 @@ void AudioService::AudioInputTask() {
+@@ -326,14 +468,48 @@ void AudioService::AudioInputTask() {
  void AudioService::AudioOutputTask() {
      while (true) {
          std::unique_lock<std::mutex> lock(audio_queue_mutex_);
@@ -278,10 +293,12 @@ index 7f7582b5..eabb1b67 100644
 +            }
 +        }
 +
++        const esp_ae_rate_cvt_handle_t ext_resampler =
++            is_external ? external_output_resampler_.GetLocked() : nullptr;
          output_in_flight_ = true;
          audio_queue_cv_.notify_all();
          lock.unlock();
-@@ -344,12 +499,34 @@ void AudioService::AudioOutputTask() {
+@@ -344,12 +520,34 @@ void AudioService::AudioOutputTask() {
              codec_->EnableOutput(true);
          }
  
@@ -293,17 +310,17 @@ index 7f7582b5..eabb1b67 100644
 +            }
 +            codec_->OutputData(task.pcm);
 +        } else if (ext_frame.sample_rate_hz != static_cast<uint32_t>(codec_->output_sample_rate())) {
-+            if (external_output_resampler_ == nullptr) {
++            if (ext_resampler == nullptr) {
 +                ESP_LOGE(TAG, "External PCM output resampler is unavailable");
 +            } else {
 +                uint32_t output_samples = 0;
-+                esp_ae_rate_cvt_get_max_out_sample_num(external_output_resampler_,
-+                                                       ext_frame.pcm.size(), &output_samples);
++                esp_ae_rate_cvt_get_max_out_sample_num(ext_resampler, ext_frame.pcm.size(),
++                                                       &output_samples);
 +                std::vector<int16_t> resampled(output_samples);
 +                uint32_t actual_output = output_samples;
 +                auto cvt_result = esp_ae_rate_cvt_process(
-+                    external_output_resampler_, (esp_ae_sample_t)ext_frame.pcm.data(),
-+                    ext_frame.pcm.size(), (esp_ae_sample_t)resampled.data(), &actual_output);
++                    ext_resampler, (esp_ae_sample_t)ext_frame.pcm.data(), ext_frame.pcm.size(),
++                    (esp_ae_sample_t)resampled.data(), &actual_output);
 +                if (cvt_result == ESP_AE_ERR_OK) {
 +                    resampled.resize(actual_output);
 +                    codec_->OutputData(resampled);
@@ -320,7 +337,7 @@ index 7f7582b5..eabb1b67 100644
          /* Update the last output time */
          last_output_time_ = std::chrono::steady_clock::now();
          debug_statistics_.playback_count++;
-@@ -358,7 +535,7 @@ void AudioService::AudioOutputTask() {
+@@ -358,7 +556,7 @@ void AudioService::AudioOutputTask() {
          lock.lock();
  #if CONFIG_USE_SERVER_AEC
          /* Record the timestamp for server AEC */
@@ -329,7 +346,7 @@ index 7f7582b5..eabb1b67 100644
              if (timestamp_queue_.full()) {
                  timestamp_queue_.pop_front();
              }
-@@ -466,6 +643,7 @@ void AudioService::OpusCodecTask() {
+@@ -466,6 +664,7 @@ void AudioService::OpusCodecTask() {
          if (!audio_encode_queue_.empty()) {
              auto task = std::move(audio_encode_queue_.front());
              audio_encode_queue_.pop_front();
@@ -337,7 +354,7 @@ index 7f7582b5..eabb1b67 100644
              audio_queue_cv_.notify_all();
              lock.unlock();
  
-@@ -523,6 +701,8 @@ void AudioService::OpusCodecTask() {
+@@ -523,6 +722,8 @@ void AudioService::OpusCodecTask() {
                           task.pcm.size(), encoder_frame_size_);
              }
              lock.lock();
@@ -346,7 +363,7 @@ index 7f7582b5..eabb1b67 100644
          }
      }
  
-@@ -575,6 +755,9 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
+@@ -575,6 +776,9 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
      {
          /* Push the task to the encode queue */
          std::unique_lock<std::mutex> lock(audio_queue_mutex_);
@@ -356,7 +373,7 @@ index 7f7582b5..eabb1b67 100644
  
          /* If the task is to send queue, we need to set the timestamp */
          if (type == kAudioTaskTypeEncodeToSendQueue && !timestamp_queue_.empty()) {
-@@ -606,8 +789,50 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
+@@ -606,8 +810,50 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
      }
  }
  
@@ -407,7 +424,7 @@ index 7f7582b5..eabb1b67 100644
      const uint32_t generation = playback_generation_;
      if (audio_decode_queue_.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
          if (wait) {
-@@ -659,7 +884,15 @@ std::unique_ptr<AudioStreamPacket> AudioService::PopWakeWordPacket() {
+@@ -659,7 +905,15 @@ std::unique_ptr<AudioStreamPacket> AudioService::PopWakeWordPacket() {
  }
  
  void AudioService::EnableWakeWordDetection(bool enable) {
@@ -423,7 +440,7 @@ index 7f7582b5..eabb1b67 100644
      if (enable) {
          if (!InitializeAudioEngine()) {
              xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
-@@ -707,7 +940,15 @@ void AudioService::ReleaseWakeWordResources() {
+@@ -707,7 +961,15 @@ void AudioService::ReleaseWakeWordResources() {
  }
  
  void AudioService::EnableVoiceProcessing(bool enable) {
@@ -439,7 +456,7 @@ index 7f7582b5..eabb1b67 100644
  
      if (enable) {
          if (!InitializeAudioEngine()) {
-@@ -732,7 +973,15 @@ void AudioService::EnableVoiceProcessing(bool enable) {
+@@ -732,7 +994,15 @@ void AudioService::EnableVoiceProcessing(bool enable) {
  }
  
  void AudioService::EnableAudioTesting(bool enable) {
@@ -455,7 +472,7 @@ index 7f7582b5..eabb1b67 100644
      if (enable) {
          xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
      } else {
-@@ -749,9 +998,20 @@ void AudioService::EnableAudioTesting(bool enable) {
+@@ -749,9 +1019,20 @@ void AudioService::EnableAudioTesting(bool enable) {
  }
  
  void AudioService::EnableDeviceAec(bool enable) {
@@ -476,7 +493,7 @@ index 7f7582b5..eabb1b67 100644
      if (audio_engine_initialized_) {
          audio_engine_->EnableDeviceAec(enable);
      } else {
-@@ -761,7 +1021,381 @@ void AudioService::EnableDeviceAec(bool enable) {
+@@ -761,7 +1042,407 @@ void AudioService::EnableDeviceAec(bool enable) {
  
  void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) { callbacks_ = callbacks; }
  
@@ -634,12 +651,13 @@ index 7f7582b5..eabb1b67 100644
 +    format.capture_channels = 1;
 +    format.capture_frame_duration_ms = external_capture_uses_afe_ ? OPUS_FRAME_DURATION_MS : 10;
 +    format.capture_aec_active = external_capture_aec_active_;
++    const int raw_native_rate = codec_ != nullptr ? codec_->output_sample_rate() : 0;
 +    format.native_playback_sample_rate_hz =
-+        codec_ != nullptr ? static_cast<uint32_t>(codec_->output_sample_rate()) : 16000;
++        raw_native_rate > 0 ? static_cast<uint32_t>(raw_native_rate) : 16000;
 +    format.playback_channels = 1;
-+    format.supports_16k_playback =
-+        codec_ != nullptr &&
-+        (codec_->output_sample_rate() == 16000 || external_output_resampler_ != nullptr);
++    // Capability-based: 16 kHz conversion is supported whenever a valid codec
++    // output rate is available; the resampler handle opens lazily on first use.
++    format.supports_16k_playback = raw_native_rate > 0;
 +    return format;
 +}
 +
@@ -746,10 +764,13 @@ index 7f7582b5..eabb1b67 100644
 +    if (codec_ == nullptr || pcm.empty()) {
 +        return ExternalAudioWriteResult::kUnsupportedFormat;
 +    }
-+    const uint32_t native_rate = static_cast<uint32_t>(codec_->output_sample_rate());
-+    const bool rate_supported =
-+        sample_rate_hz == native_rate ||
-+        (sample_rate_hz == 16000 && external_output_resampler_ != nullptr);
++    const int raw_native_rate = codec_->output_sample_rate();
++    if (raw_native_rate <= 0) {
++        return ExternalAudioWriteResult::kUnsupportedFormat;
++    }
++    const uint32_t native_rate = static_cast<uint32_t>(raw_native_rate);
++    const bool needs_16k_resample = (sample_rate_hz == 16000 && native_rate != 16000);
++    const bool rate_supported = (sample_rate_hz == native_rate) || (sample_rate_hz == 16000);
 +    const size_t max_samples = (sample_rate_hz / 1000) * 120;  // Up to 120 ms per frame
 +    if (!rate_supported || max_samples == 0 || pcm.size() > max_samples) {
 +        return ExternalAudioWriteResult::kUnsupportedFormat;
@@ -769,19 +790,40 @@ index 7f7582b5..eabb1b67 100644
 +        return ExternalAudioWriteResult::kStaleSession;
 +    }
 +
-+    if (external_playback_turn_id_ != turn_id) {
++    // Complete turn, sequence, and queue eligibility checks BEFORE lazy
++    // resampler open so an ineligible frame never allocates and a failed open
++    // leaves turn/sequence/queue state untouched.
++    const bool turn_changed = (external_playback_turn_id_ != turn_id);
++    if (turn_changed) {
 +        if (!ext->playback_queue.empty() || output_in_flight_) {
 +            return ExternalAudioWriteResult::kWouldBlock;
 +        }
-+        external_playback_turn_id_ = turn_id;
-+        external_last_playback_sequence_ = 0;
-+    }
-+
-+    if (sequence <= external_last_playback_sequence_) {
++    } else if (sequence <= external_last_playback_sequence_) {
 +        return ExternalAudioWriteResult::kStaleSession;
 +    }
 +    if (ext->playback_queue.full()) {
 +        return ExternalAudioWriteResult::kWouldBlock;
++    }
++
++    if (needs_16k_resample && !external_output_resampler_.IsOpenLocked()) {
++        bool opened_now = false;
++        const int resampler_ret =
++            external_output_resampler_.EnsureOpenLocked(16000, native_rate, &opened_now);
++        if (!external_output_resampler_.IsOpenLocked()) {
++            ESP_LOGE(TAG,
++                     "Failed to lazily open external PCM output resampler (16000 -> %lu Hz): %d",
++                     static_cast<unsigned long>(native_rate), resampler_ret);
++            return ExternalAudioWriteResult::kUnsupportedFormat;
++        }
++        if (opened_now) {
++            ESP_LOGI(TAG, "Lazily opened external PCM output resampler (16000 -> %lu Hz)",
++                     static_cast<unsigned long>(native_rate));
++        }
++    }
++
++    if (turn_changed) {
++        external_playback_turn_id_ = turn_id;
++        external_last_playback_sequence_ = 0;
 +    }
 +
 +    ExternalPlaybackFrame frame;
@@ -834,8 +876,9 @@ index 7f7582b5..eabb1b67 100644
 +        audio_queue_cv_.wait(lock, [this]() { return !output_in_flight_; });
 +        external_playback_turn_id_ = 0;
 +        external_last_playback_sequence_ = 0;
-+        if (external_output_resampler_ != nullptr) {
-+            esp_ae_rate_cvt_reset(external_output_resampler_);
++        if (auto ext_resampler = external_output_resampler_.GetLocked();
++            ext_resampler != nullptr) {
++            esp_ae_rate_cvt_reset(ext_resampler);
 +        }
 +        notify_drained = MarkPlaybackDrainedLocked();
 +        audio_queue_cv_.notify_all();
@@ -858,7 +901,7 @@ index 7f7582b5..eabb1b67 100644
      if (!codec_->output_enabled()) {
          esp_timer_stop(audio_power_timer_);
          esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
-@@ -787,7 +1421,9 @@ void AudioService::PlaySound(const std::string_view& ogg) {
+@@ -787,7 +1468,9 @@ void AudioService::PlaySound(const std::string_view& ogg) {
  
  bool AudioService::IsIdle() {
      std::lock_guard<std::mutex> lock(audio_queue_mutex_);
@@ -869,7 +912,7 @@ index 7f7582b5..eabb1b67 100644
  }
  
  bool AudioService::IsPlaybackIdle() {
-@@ -799,6 +1435,10 @@ void AudioService::ResetDecoder() {
+@@ -799,6 +1482,10 @@ void AudioService::ResetDecoder() {
      bool notify_drained = false;
      {
          std::lock_guard<std::mutex> lock(audio_queue_mutex_);
@@ -880,7 +923,7 @@ index 7f7582b5..eabb1b67 100644
          ++playback_generation_;
          std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
          if (opus_decoder_ != nullptr) {
-@@ -818,7 +1458,9 @@ void AudioService::ResetDecoder() {
+@@ -818,7 +1505,9 @@ void AudioService::ResetDecoder() {
  }
  
  bool AudioService::IsPlaybackDrainedLocked() const {
@@ -892,7 +935,7 @@ index 7f7582b5..eabb1b67 100644
  }
  
 diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
-index f8b510f6..bfa4c4ea 100644
+index f8b510f6..1213cf49 100644
 --- a/main/audio/audio_service.h
 +++ b/main/audio/audio_service.h
 @@ -18,6 +18,7 @@
@@ -1017,19 +1060,28 @@ index f8b510f6..bfa4c4ea 100644
      bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
      std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
      void PlaySound(const std::string_view& sound);
-@@ -156,9 +236,11 @@ private:
+@@ -156,9 +236,20 @@ private:
      void* opus_encoder_ = nullptr;
      void* opus_decoder_ = nullptr;
      std::mutex decoder_mutex_;
 +    std::mutex external_route_control_mutex_;
      std::mutex input_resampler_mutex_;
++    struct ExternalOutputResamplerOps {
++        static int Open(uint32_t src_rate_hz, uint32_t dst_rate_hz,
++                        esp_ae_rate_cvt_handle_t* out) noexcept;
++        static void Close(esp_ae_rate_cvt_handle_t handle) noexcept;
++    };
++
      esp_ae_rate_cvt_handle_t input_resampler_ = nullptr;
      esp_ae_rate_cvt_handle_t output_resampler_ = nullptr;
-+    esp_ae_rate_cvt_handle_t external_output_resampler_ = nullptr;
++    qubito::ai::LazyExternalResamplerSlot<esp_ae_rate_cvt_handle_t, ExternalOutputResamplerOps>
++        external_output_resampler_;
++    static_assert(sizeof(external_output_resampler_) == sizeof(esp_ae_rate_cvt_handle_t),
++                  "Lazy external output resampler slot must remain handle-sized in AudioService");
  
      // Encoder/Decoder state
      int encoder_sample_rate_ = 16000;
-@@ -178,7 +260,7 @@ private:
+@@ -178,7 +269,7 @@ private:
      TaskHandle_t audio_input_task_handle_ = nullptr;
      TaskHandle_t audio_output_task_handle_ = nullptr;
      TaskHandle_t opus_codec_task_handle_ = nullptr;
@@ -1038,7 +1090,7 @@ index f8b510f6..bfa4c4ea 100644
      std::condition_variable audio_queue_cv_;
      // Testing records up to AUDIO_TESTING_MAX_DURATION_MS, then swaps into the
      // decode queue. Both queues must share this capacity so swap() is valid.
-@@ -190,6 +272,23 @@ private:
+@@ -190,6 +281,23 @@ private:
          audio_testing_queue_;
      FixedQueue<AudioTask, MAX_ENCODE_TASKS_IN_QUEUE> audio_encode_queue_;
      FixedQueue<AudioTask, MAX_PLAYBACK_TASKS_IN_QUEUE> audio_playback_queue_;
@@ -1062,7 +1114,7 @@ index f8b510f6..bfa4c4ea 100644
      bool decode_in_flight_ = false;
      bool output_in_flight_ = false;
      bool playback_drained_notified_ = true;
-@@ -215,6 +314,9 @@ private:
+@@ -215,6 +323,9 @@ private:
      void AudioOutputTask();
      void OpusCodecTask();
      void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
