@@ -171,3 +171,7 @@ This directory contains the independent C1 reviews and the consolidated review d
 ## Evidence boundary
 
 These review documents record design and source reviews. They do not, by themselves, establish successful CoreS3 hardware validation or authorize flashing. Refer to the architecture status and C1 work-package documents for current implementation and test evidence.
+
+
+- **ChatGPT PR #8 Review 2** — [`review_C1_PR8_ChatGPT_2026-12-29_Review-2.md`](review_C1_PR8_ChatGPT_2026-12-29_Review-2.md)  
+  Independent read-only review of PR #8 head `f2490de` (CI run `#52640444064`). Confirms the PSRAM aligned-allocation fix, fail-closed ELF parser, target `AudioTask` size assertion, and corrected host-test scope wording. Confirms the recorded 2,288 B static DRAM recovery versus `b055f40` and 80 B below Frozen B2. Adds two low-priority refinements: validate aligned-allocation size divisibility in the generic allocator and replace the tautological concurrent-test assertion with meaningful successful-submission/consumption checks. **CONDITIONALLY ACCEPTABLE as a source change; C1 device readiness remains WAIT.**
