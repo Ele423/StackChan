@@ -197,3 +197,9 @@ These review documents record design and source reviews. They do not, by themsel
 
 - **ChatGPT PR #8 Review 3** — [`review_C1_PR8_ChatGPT_2026-12-29_Review-3.md`](review_C1_PR8_ChatGPT_2026-12-29_Review-3.md)  
   Read-only follow-up review of merged commit `362a394` and post-merge CI run `#52670874657`. Independently inspects the merged allocator and host-test source, closing Review 2 refinements R2-01 (aligned-allocation size divisibility) and R2-02 (meaningful concurrent accepted/consumed frame assertions) at source/test level. Confirms merge, successful exact-commit CI, and artifact metadata; explicitly distinguishes the artifact archive digest from the firmware binary hash, which was not independently recomputed, and Gemini-reported sanitizer runs from independently reproduced tests. **MERGE AND POST-MERGE CI VERIFIED; C1 device readiness remains WAIT pending hardware validation.**
+
+## C1 PR8-01 Gemini Live smoke-test evidence review
+
+- **ChatGPT PR8-01 Gemini Live Smoke-Test Review 1** — [`review_C1_PR8_01_GeminiSmoke_ChatGPT_2026-12-30_Review-1.md`](review_C1_PR8_01_GeminiSmoke_ChatGPT_2026-12-30_Review-1.md)  
+  Independent read-only review of Revision 2 (`3b8a44e`) of the PR8-01 Gemini Live CoreS3 smoke-test evidence for firmware `362a394`. Accepts the preserved run3/run4 evidence: 18 completed voice turns, two verified server-side interruptions, route reuse with zero additional PSRAM allocation, clean teardown/idle recovery, and internal-SRAM minimums above the stated gate. Accepts the source-level explanation of the earlier run2 `ws->Connect()` stall as a separate connection-path robustness defect, not a PR #9 scope item. **PR8-01 hardware gate APPROVED CLOSED; PR #9 plan APPROVED TO DRAFT** (lazy external output resampler + shorter `QubitoAIConfig` lifetime; zero `sdkconfig` changes); **overall C1 device readiness remains WAIT.**
+
