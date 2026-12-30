@@ -99,3 +99,18 @@ target_link_libraries(gemini_downlink_pipeline_test PRIVATE Threads::Threads)
 target_compile_features(gemini_downlink_pipeline_test PRIVATE cxx_std_17)
 
 add_test(NAME gemini_downlink_pipeline_test COMMAND $<TARGET_FILE:gemini_downlink_pipeline_test>)
+
+add_executable(external_audio_route_test
+    external_audio_route_test.cpp
+)
+
+target_include_directories(external_audio_route_test PRIVATE
+    ../main
+)
+
+target_link_libraries(external_audio_route_test PRIVATE Threads::Threads)
+
+target_compile_features(external_audio_route_test PRIVATE cxx_std_17)
+
+add_test(NAME external_audio_route_test COMMAND $<TARGET_FILE:external_audio_route_test>)
+

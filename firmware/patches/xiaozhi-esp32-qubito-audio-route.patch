@@ -1,8 +1,24 @@
 diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
-index 7f7582b5..608d0306 100644
+index 7f7582b5..eabb1b67 100644
 --- a/main/audio/audio_service.cc
 +++ b/main/audio/audio_service.cc
-@@ -43,6 +43,9 @@ AudioService::~AudioService() {
+@@ -28,6 +28,15 @@
+ AudioService::AudioService() { event_group_ = xEventGroupCreate(); }
+ 
+ AudioService::~AudioService() {
++    service_stopped_.store(true);
++    ExternalAudioRouteBuffers* to_free = nullptr;
++    {
++        std::unique_lock<std::mutex> lock(audio_queue_mutex_);
++        audio_queue_cv_.notify_all();
++        audio_queue_cv_.wait(lock, [this]() { return !output_in_flight_; });
++        to_free = external_buffers_.ReleaseForDestructionLocked();
++    }
++    qubito::ai::LazyExternalBufferSlot<ExternalAudioRouteBuffers>::DestroyDetached(to_free);
+     if (event_group_ != nullptr) {
+         vEventGroupDelete(event_group_);
+     }
+@@ -43,6 +52,9 @@ AudioService::~AudioService() {
      if (output_resampler_ != nullptr) {
          esp_ae_rate_cvt_close(output_resampler_);
      }
@@ -12,7 +28,7 @@ index 7f7582b5..608d0306 100644
  }
  
  void AudioService::Initialize(AudioCodec* codec) {
-@@ -79,12 +82,35 @@ void AudioService::Initialize(AudioCodec* codec) {
+@@ -79,12 +91,35 @@ void AudioService::Initialize(AudioCodec* codec) {
          }
      }
  
@@ -48,7 +64,7 @@ index 7f7582b5..608d0306 100644
          PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
      });
      audio_engine_->OnVadStateChange([this](bool speaking) {
-@@ -115,10 +141,17 @@ void AudioService::Initialize(AudioCodec* codec) {
+@@ -115,10 +150,17 @@ void AudioService::Initialize(AudioCodec* codec) {
  }
  
  void AudioService::Start() {
@@ -67,7 +83,7 @@ index 7f7582b5..608d0306 100644
  
      esp_timer_start_periodic(audio_power_timer_, 1000000);
  
-@@ -161,25 +194,42 @@ void AudioService::Start() {
+@@ -161,25 +203,42 @@ void AudioService::Start() {
  #endif
  
      /* Start the opus codec task */
@@ -113,7 +129,7 @@ index 7f7582b5..608d0306 100644
          audio_encode_queue_.clear();
          audio_decode_queue_.clear();
          audio_playback_queue_.clear();
-@@ -187,6 +237,8 @@ void AudioService::Stop() {
+@@ -187,6 +246,8 @@ void AudioService::Stop() {
          notify_drained = MarkPlaybackDrainedLocked();
          audio_queue_cv_.notify_all();
      }
@@ -122,7 +138,7 @@ index 7f7582b5..608d0306 100644
      if (notify_drained && callbacks_.on_playback_drained) {
          callbacks_.on_playback_drained();
      }
-@@ -242,7 +294,8 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
+@@ -242,7 +303,8 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
  void AudioService::AudioInputTask() {
      constexpr EventBits_t kAudioInputActiveBits = AS_EVENT_AUDIO_TESTING_RUNNING |
                                                    AS_EVENT_WAKE_WORD_RUNNING |
@@ -132,7 +148,7 @@ index 7f7582b5..608d0306 100644
  
      while (true) {
          EventBits_t bits = xEventGroupWaitBits(
-@@ -278,6 +331,61 @@ void AudioService::AudioInputTask() {
+@@ -278,6 +340,61 @@ void AudioService::AudioInputTask() {
              continue;
          }
  
@@ -194,7 +210,7 @@ index 7f7582b5..608d0306 100644
          /* Used for audio testing in NetworkConfiguring mode by clicking the BOOT button */
          if (bits & AS_EVENT_AUDIO_TESTING_RUNNING) {
              bool testing_queue_full = false;
-@@ -293,6 +401,9 @@ void AudioService::AudioInputTask() {
+@@ -293,6 +410,9 @@ void AudioService::AudioInputTask() {
              std::vector<int16_t> data;
              int samples = OPUS_FRAME_DURATION_MS * 16000 / 1000;
              if (ReadAudioData(data, 16000, samples)) {
@@ -204,7 +220,7 @@ index 7f7582b5..608d0306 100644
                  // If input channels is 2, we need to fetch the left channel data
                  if (codec_->input_channels() == 2) {
                      auto mono_data = std::vector<int16_t>(data.size() / 2);
-@@ -311,6 +422,9 @@ void AudioService::AudioInputTask() {
+@@ -311,6 +431,9 @@ void AudioService::AudioInputTask() {
              int samples = 160;  // 10ms
              std::vector<int16_t> data;
              if (ReadAudioData(data, 16000, samples)) {
@@ -214,15 +230,16 @@ index 7f7582b5..608d0306 100644
                  audio_engine_->Feed(std::move(data));
                  continue;
              }
-@@ -326,14 +440,44 @@ void AudioService::AudioInputTask() {
+@@ -326,14 +449,46 @@ void AudioService::AudioInputTask() {
  void AudioService::AudioOutputTask() {
      while (true) {
          std::unique_lock<std::mutex> lock(audio_queue_mutex_);
 -        audio_queue_cv_.wait(
 -            lock, [this]() { return !audio_playback_queue_.empty() || service_stopped_.load(); });
 +        audio_queue_cv_.wait(lock, [this]() {
-+            return !audio_playback_queue_.empty() || !external_playback_queue_.empty() ||
-+                   service_stopped_.load();
++            const auto* ext = external_buffers_.GetLocked();
++            return !audio_playback_queue_.empty() ||
++                   (ext != nullptr && !ext->playback_queue.empty()) || service_stopped_.load();
 +        });
          if (service_stopped_.load()) {
              break;
@@ -230,57 +247,63 @@ index 7f7582b5..608d0306 100644
  
 -        auto task = std::move(audio_playback_queue_.front());
 -        audio_playback_queue_.pop_front();
++        bool is_external = false;
 +        AudioTask task;
-+        if (!external_playback_queue_.empty()) {
-+            task = std::move(external_playback_queue_.front());
-+            external_playback_queue_.pop_front();
++        ExternalPlaybackFrame ext_frame;
++        if (auto* ext = external_buffers_.GetLocked();
++            ext != nullptr && !ext->playback_queue.empty()) {
++            is_external = true;
++            ext_frame = std::move(ext->playback_queue.front());
++            ext->playback_queue.pop_front();
 +        } else {
 +            task = std::move(audio_playback_queue_.front());
 +            audio_playback_queue_.pop_front();
 +        }
 +
-+        bool should_output = true;
-+        if (task.external_route_lease != 0) {
-+            should_output = task.external_route_lease == external_route_lease_ &&
-+                            task.external_playback_generation == external_playback_generation_ &&
-+                            task.external_session_id == external_route_session_id_ &&
-+                            !external_cancel_all_ && task.external_turn_id != 0 &&
-+                            task.external_turn_id > external_cancelled_turn_id_ &&
-+                            (external_playback_turn_id_ == 0 ||
-+                             task.external_turn_id == external_playback_turn_id_);
-+        }
-+
-+        if (!should_output) {
-+            const bool notify_drained = MarkPlaybackDrainedLocked();
-+            audio_queue_cv_.notify_all();
-+            lock.unlock();
-+            if (notify_drained && callbacks_.on_playback_drained) {
-+                callbacks_.on_playback_drained();
++        if (is_external) {
++            const qubito::ai::ExternalPlaybackValidityContext ctx{
++                external_route_lease_, external_playback_generation_, external_route_session_id_,
++                external_playback_turn_id_, external_cancelled_turn_id_, external_cancel_all_,
++            };
++            if (!qubito::ai::ShouldOutputExternalPlaybackFrame(
++                    ext_frame.route_lease, ext_frame.playback_generation, ext_frame.session_id,
++                    ext_frame.turn_id, ctx)) {
++                const bool notify_drained = MarkPlaybackDrainedLocked();
++                audio_queue_cv_.notify_all();
++                lock.unlock();
++                if (notify_drained && callbacks_.on_playback_drained) {
++                    callbacks_.on_playback_drained();
++                }
++                continue;
 +            }
-+            continue;
 +        }
 +
          output_in_flight_ = true;
          audio_queue_cv_.notify_all();
          lock.unlock();
-@@ -348,7 +492,29 @@ void AudioService::AudioOutputTask() {
-             callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
+@@ -344,12 +499,34 @@ void AudioService::AudioOutputTask() {
+             codec_->EnableOutput(true);
          }
  
--        codec_->OutputData(task.pcm);
-+        if (task.external_route_lease != 0 &&
-+            task.external_sample_rate_hz != static_cast<uint32_t>(codec_->output_sample_rate())) {
+-        if (task.playback_id != 0 && callbacks_.on_playback_progress) {
+-            callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
++        if (!is_external) {
++            if (task.playback_id != 0 && callbacks_.on_playback_progress) {
++                callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
++            }
++            codec_->OutputData(task.pcm);
++        } else if (ext_frame.sample_rate_hz != static_cast<uint32_t>(codec_->output_sample_rate())) {
 +            if (external_output_resampler_ == nullptr) {
 +                ESP_LOGE(TAG, "External PCM output resampler is unavailable");
 +            } else {
 +                uint32_t output_samples = 0;
-+                esp_ae_rate_cvt_get_max_out_sample_num(external_output_resampler_, task.pcm.size(),
-+                                                       &output_samples);
++                esp_ae_rate_cvt_get_max_out_sample_num(external_output_resampler_,
++                                                       ext_frame.pcm.size(), &output_samples);
 +                std::vector<int16_t> resampled(output_samples);
 +                uint32_t actual_output = output_samples;
 +                auto cvt_result = esp_ae_rate_cvt_process(
-+                    external_output_resampler_, (esp_ae_sample_t)task.pcm.data(), task.pcm.size(),
-+                    (esp_ae_sample_t)resampled.data(), &actual_output);
++                    external_output_resampler_, (esp_ae_sample_t)ext_frame.pcm.data(),
++                    ext_frame.pcm.size(), (esp_ae_sample_t)resampled.data(), &actual_output);
 +                if (cvt_result == ESP_AE_ERR_OK) {
 +                    resampled.resize(actual_output);
 +                    codec_->OutputData(resampled);
@@ -289,12 +312,24 @@ index 7f7582b5..608d0306 100644
 +                }
 +            }
 +        } else {
-+            codec_->OutputData(task.pcm);
-+        }
++            codec_->OutputData(ext_frame.pcm);
+         }
  
+-        codec_->OutputData(task.pcm);
+-
          /* Update the last output time */
          last_output_time_ = std::chrono::steady_clock::now();
-@@ -466,6 +632,7 @@ void AudioService::OpusCodecTask() {
+         debug_statistics_.playback_count++;
+@@ -358,7 +535,7 @@ void AudioService::AudioOutputTask() {
+         lock.lock();
+ #if CONFIG_USE_SERVER_AEC
+         /* Record the timestamp for server AEC */
+-        if (task.timestamp > 0) {
++        if (!is_external && task.timestamp > 0) {
+             if (timestamp_queue_.full()) {
+                 timestamp_queue_.pop_front();
+             }
+@@ -466,6 +643,7 @@ void AudioService::OpusCodecTask() {
          if (!audio_encode_queue_.empty()) {
              auto task = std::move(audio_encode_queue_.front());
              audio_encode_queue_.pop_front();
@@ -302,7 +337,7 @@ index 7f7582b5..608d0306 100644
              audio_queue_cv_.notify_all();
              lock.unlock();
  
-@@ -523,6 +690,8 @@ void AudioService::OpusCodecTask() {
+@@ -523,6 +701,8 @@ void AudioService::OpusCodecTask() {
                           task.pcm.size(), encoder_frame_size_);
              }
              lock.lock();
@@ -311,7 +346,7 @@ index 7f7582b5..608d0306 100644
          }
      }
  
-@@ -575,6 +744,9 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
+@@ -575,6 +755,9 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
      {
          /* Push the task to the encode queue */
          std::unique_lock<std::mutex> lock(audio_queue_mutex_);
@@ -321,12 +356,16 @@ index 7f7582b5..608d0306 100644
  
          /* If the task is to send queue, we need to set the timestamp */
          if (type == kAudioTaskTypeEncodeToSendQueue && !timestamp_queue_.empty()) {
-@@ -606,8 +778,44 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
+@@ -606,8 +789,50 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
      }
  }
  
 +void AudioService::PushExternalCapturedPcmLocked(uint32_t session_id, uint32_t turn_id,
 +                                                 bool aec_processed, std::vector<int16_t>&& pcm) {
++    auto* ext = external_buffers_.GetLocked();
++    if (ext == nullptr) {
++        return;
++    }
 +    ExternalAudioFrame frame;
 +    frame.session_id = session_id;
 +    frame.turn_id = turn_id;
@@ -335,11 +374,11 @@ index 7f7582b5..608d0306 100644
 +    frame.monotonic_timestamp_us = static_cast<uint64_t>(esp_timer_get_time());
 +    frame.aec_processed = aec_processed;
 +    frame.pcm = std::move(pcm);
-+    if (external_capture_queue_.full()) {
-+        external_capture_queue_.pop_front();
++    if (ext->capture_queue.full()) {
++        ext->capture_queue.pop_front();
 +        external_capture_drop_count_.fetch_add(1);
 +    }
-+    external_capture_queue_.push_back(std::move(frame));
++    ext->capture_queue.push_back(std::move(frame));
 +    audio_queue_cv_.notify_all();
 +}
 +
@@ -354,8 +393,10 @@ index 7f7582b5..608d0306 100644
 +    external_cancel_all_ = false;
 +    external_capture_uses_afe_ = false;
 +    external_capture_aec_active_ = false;
-+    external_capture_queue_.clear();
-+    external_playback_queue_.clear();
++    if (auto* ext = external_buffers_.GetLocked()) {
++        ext->capture_queue.clear();
++        ext->playback_queue.clear();
++    }
 +}
 +
  bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait) {
@@ -366,7 +407,7 @@ index 7f7582b5..608d0306 100644
      const uint32_t generation = playback_generation_;
      if (audio_decode_queue_.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
          if (wait) {
-@@ -659,7 +867,15 @@ std::unique_ptr<AudioStreamPacket> AudioService::PopWakeWordPacket() {
+@@ -659,7 +884,15 @@ std::unique_ptr<AudioStreamPacket> AudioService::PopWakeWordPacket() {
  }
  
  void AudioService::EnableWakeWordDetection(bool enable) {
@@ -382,7 +423,7 @@ index 7f7582b5..608d0306 100644
      if (enable) {
          if (!InitializeAudioEngine()) {
              xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
-@@ -707,7 +923,15 @@ void AudioService::ReleaseWakeWordResources() {
+@@ -707,7 +940,15 @@ void AudioService::ReleaseWakeWordResources() {
  }
  
  void AudioService::EnableVoiceProcessing(bool enable) {
@@ -398,7 +439,7 @@ index 7f7582b5..608d0306 100644
  
      if (enable) {
          if (!InitializeAudioEngine()) {
-@@ -732,7 +956,15 @@ void AudioService::EnableVoiceProcessing(bool enable) {
+@@ -732,7 +973,15 @@ void AudioService::EnableVoiceProcessing(bool enable) {
  }
  
  void AudioService::EnableAudioTesting(bool enable) {
@@ -414,7 +455,7 @@ index 7f7582b5..608d0306 100644
      if (enable) {
          xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
      } else {
-@@ -749,9 +981,20 @@ void AudioService::EnableAudioTesting(bool enable) {
+@@ -749,9 +998,20 @@ void AudioService::EnableAudioTesting(bool enable) {
  }
  
  void AudioService::EnableDeviceAec(bool enable) {
@@ -435,7 +476,7 @@ index 7f7582b5..608d0306 100644
      if (audio_engine_initialized_) {
          audio_engine_->EnableDeviceAec(enable);
      } else {
-@@ -761,7 +1004,330 @@ void AudioService::EnableDeviceAec(bool enable) {
+@@ -761,7 +1021,381 @@ void AudioService::EnableDeviceAec(bool enable) {
  
  void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) { callbacks_ = callbacks; }
  
@@ -459,14 +500,42 @@ index 7f7582b5..608d0306 100644
 +         AS_EVENT_AUDIO_PROCESSOR_RUNNING | AS_EVENT_AUDIO_INPUT_STOP_REQUEST |
 +         AS_EVENT_EXTERNAL_AUDIO_ROUTE_RUNNING | AS_EVENT_EXTERNAL_AUDIO_CAPTURE_RUNNING);
 +
++    bool needs_buffers = false;
 +    {
 +        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
++        const auto* ext = external_buffers_.GetLocked();
 +        if (service_stopped_.load() || session_id == 0 || active_bits != 0 ||
 +            external_route_lease_ != 0 || !audio_encode_queue_.empty() ||
 +            !audio_decode_queue_.empty() || !audio_playback_queue_.empty() ||
-+            !external_playback_queue_.empty() || !audio_send_queue_.empty() ||
++            (ext != nullptr && !ext->playback_queue.empty()) || !audio_send_queue_.empty() ||
 +            !audio_testing_queue_.empty() || encode_in_flight_ || decode_in_flight_ ||
 +            output_in_flight_) {
++            return false;
++        }
++        needs_buffers = (ext == nullptr);
++    }
++
++    // Lazily allocate external route queues once in PSRAM outside audio_queue_mutex_.
++    // Fail closed before mutating AFE or route state if PSRAM allocation fails.
++    ExternalAudioRouteBuffers* newly_allocated = nullptr;
++    if (needs_buffers) {
++        qubito::ai::ExternalBufferAllocStatus alloc_status =
++            qubito::ai::ExternalBufferAllocStatus::kOk;
++        newly_allocated =
++            qubito::ai::LazyExternalBufferSlot<ExternalAudioRouteBuffers>::AllocateDetached(
++                &alloc_status);
++        if (newly_allocated == nullptr) {
++            if (alloc_status == qubito::ai::ExternalBufferAllocStatus::kMisaligned) {
++                ESP_LOGE(TAG,
++                         "Rejected misaligned PSRAM external audio route buffers (%u B, required align=%u)",
++                         static_cast<unsigned>(sizeof(ExternalAudioRouteBuffers)),
++                         static_cast<unsigned>(alignof(ExternalAudioRouteBuffers)));
++            } else {
++                ESP_LOGE(TAG,
++                         "Failed to allocate PSRAM external audio route buffers (%u B, align=%u)",
++                         static_cast<unsigned>(sizeof(ExternalAudioRouteBuffers)),
++                         static_cast<unsigned>(alignof(ExternalAudioRouteBuffers)));
++            }
 +            return false;
 +        }
 +    }
@@ -485,25 +554,38 @@ index 7f7582b5..608d0306 100644
 +        }
 +    }
 +
-+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-+    if (service_stopped_.load() || external_route_lease_ != 0) {
-+        return false;
++    ExternalAudioRouteBuffers* to_destroy = nullptr;
++    bool acquired = false;
++    {
++        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
++        if (service_stopped_.load() || external_route_lease_ != 0) {
++            to_destroy = newly_allocated;
++        } else {
++            if (newly_allocated != nullptr) {
++                to_destroy = external_buffers_.AdoptOnceLocked(newly_allocated);
++            }
++            if (external_buffers_.IsAllocatedLocked()) {
++                ++next_external_route_lease_;
++                if (next_external_route_lease_ == 0) {
++                    ++next_external_route_lease_;
++                }
++                ResetExternalRouteStateLocked();
++                external_route_lease_ = next_external_route_lease_;
++                external_route_session_id_ = session_id;
++                external_capture_uses_afe_ = use_afe;
++                external_capture_aec_active_ = aec_active;
++                external_capture_drop_count_.store(0);
++                ++external_playback_generation_;
++                lease_id = external_route_lease_;
++                xEventGroupSetBits(event_group_, AS_EVENT_EXTERNAL_AUDIO_ROUTE_RUNNING);
++                acquired = true;
++            }
++        }
 +    }
-+
-+    ++next_external_route_lease_;
-+    if (next_external_route_lease_ == 0) {
-+        ++next_external_route_lease_;
++    if (to_destroy != nullptr) {
++        qubito::ai::LazyExternalBufferSlot<ExternalAudioRouteBuffers>::DestroyDetached(to_destroy);
 +    }
-+    ResetExternalRouteStateLocked();
-+    external_route_lease_ = next_external_route_lease_;
-+    external_route_session_id_ = session_id;
-+    external_capture_uses_afe_ = use_afe;
-+    external_capture_aec_active_ = aec_active;
-+    external_capture_drop_count_.store(0);
-+    ++external_playback_generation_;
-+    lease_id = external_route_lease_;
-+    xEventGroupSetBits(event_group_, AS_EVENT_EXTERNAL_AUDIO_ROUTE_RUNNING);
-+    return true;
++    return acquired;
 +}
 +
 +bool AudioService::ReleaseExternalAudioRoute(uint32_t lease_id) {
@@ -518,7 +600,9 @@ index 7f7582b5..608d0306 100644
 +        session_id = external_route_session_id_;
 +        used_afe = external_capture_uses_afe_;
 +        external_capture_turn_id_ = 0;
-+        external_capture_queue_.clear();
++        if (auto* ext = external_buffers_.GetLocked()) {
++            ext->capture_queue.clear();
++        }
 +    }
 +
 +    xEventGroupClearBits(event_group_, AS_EVENT_EXTERNAL_AUDIO_CAPTURE_RUNNING);
@@ -569,7 +653,8 @@ index 7f7582b5..608d0306 100644
 +    bool fresh_start = false;
 +    {
 +        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-+        if (service_stopped_.load() || lease_id != external_route_lease_ ||
++        auto* ext = external_buffers_.GetLocked();
++        if (service_stopped_.load() || ext == nullptr || lease_id != external_route_lease_ ||
 +            session_id != external_route_session_id_) {
 +            return false;
 +        }
@@ -578,7 +663,7 @@ index 7f7582b5..608d0306 100644
 +        aec_active = external_capture_aec_active_;
 +        external_capture_turn_id_ = turn_id;
 +        external_capture_sequence_ = 0;
-+        external_capture_queue_.clear();
++        ext->capture_queue.clear();
 +        external_cancel_all_ = false;
 +    }
 +
@@ -614,7 +699,9 @@ index 7f7582b5..608d0306 100644
 +        use_afe = external_capture_uses_afe_;
 +        external_capture_turn_id_ = 0;
 +        external_capture_sequence_ = 0;
-+        external_capture_queue_.clear();
++        if (auto* ext = external_buffers_.GetLocked()) {
++            ext->capture_queue.clear();
++        }
 +        audio_queue_cv_.notify_all();
 +    }
 +
@@ -629,20 +716,22 @@ index 7f7582b5..608d0306 100644
 +                                          ExternalAudioFrame& frame, uint32_t timeout_ms) {
 +    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
 +    auto ready = [this, lease_id, session_id]() {
-+        return service_stopped_.load() || lease_id == 0 || lease_id != external_route_lease_ ||
-+               session_id == 0 || session_id != external_route_session_id_ ||
-+               !external_capture_queue_.empty();
++        const auto* ext = external_buffers_.GetLocked();
++        return service_stopped_.load() || ext == nullptr || lease_id == 0 ||
++               lease_id != external_route_lease_ || session_id == 0 ||
++               session_id != external_route_session_id_ || !ext->capture_queue.empty();
 +    };
 +    if (timeout_ms > 0 && !ready()) {
 +        audio_queue_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), ready);
 +    }
-+    if (service_stopped_.load() || lease_id == 0 || lease_id != external_route_lease_ ||
-+        session_id == 0 || session_id != external_route_session_id_ ||
-+        external_capture_queue_.empty()) {
++    auto* ext = external_buffers_.GetLocked();
++    if (service_stopped_.load() || ext == nullptr || lease_id == 0 ||
++        lease_id != external_route_lease_ || session_id == 0 ||
++        session_id != external_route_session_id_ || ext->capture_queue.empty()) {
 +        return false;
 +    }
-+    frame = std::move(external_capture_queue_.front());
-+    external_capture_queue_.pop_front();
++    frame = std::move(ext->capture_queue.front());
++    ext->capture_queue.pop_front();
 +    return true;
 +}
 +
@@ -673,13 +762,15 @@ index 7f7582b5..608d0306 100644
 +    if (service_stopped_.load()) {
 +        return ExternalAudioWriteResult::kClosed;
 +    }
-+    if (lease_id != external_route_lease_ || session_id != external_route_session_id_ ||
-+        external_cancel_all_ || turn_id <= external_cancelled_turn_id_) {
++    auto* ext = external_buffers_.GetLocked();
++    if (ext == nullptr || lease_id != external_route_lease_ ||
++        session_id != external_route_session_id_ || external_cancel_all_ ||
++        turn_id <= external_cancelled_turn_id_) {
 +        return ExternalAudioWriteResult::kStaleSession;
 +    }
 +
 +    if (external_playback_turn_id_ != turn_id) {
-+        if (!external_playback_queue_.empty() || output_in_flight_) {
++        if (!ext->playback_queue.empty() || output_in_flight_) {
 +            return ExternalAudioWriteResult::kWouldBlock;
 +        }
 +        external_playback_turn_id_ = turn_id;
@@ -689,23 +780,22 @@ index 7f7582b5..608d0306 100644
 +    if (sequence <= external_last_playback_sequence_) {
 +        return ExternalAudioWriteResult::kStaleSession;
 +    }
-+    if (external_playback_queue_.full()) {
++    if (ext->playback_queue.full()) {
 +        return ExternalAudioWriteResult::kWouldBlock;
 +    }
 +
-+    AudioTask task;
-+    task.type = kAudioTaskTypeDecodeToPlaybackQueue;
-+    task.pcm = std::move(pcm);
-+    task.external_route_lease = lease_id;
-+    task.external_playback_generation = external_playback_generation_;
-+    task.external_session_id = session_id;
-+    task.external_turn_id = turn_id;
-+    task.external_sequence = sequence;
-+    task.external_sample_rate_hz = sample_rate_hz;
-+    task.external_timestamp_us = monotonic_timestamp_us;
++    ExternalPlaybackFrame frame;
++    frame.pcm = std::move(pcm);
++    frame.route_lease = lease_id;
++    frame.playback_generation = external_playback_generation_;
++    frame.session_id = session_id;
++    frame.turn_id = turn_id;
++    frame.sequence = sequence;
++    frame.sample_rate_hz = sample_rate_hz;
++    frame.timestamp_us = monotonic_timestamp_us;
 +    external_last_playback_sequence_ = sequence;
 +    playback_drained_notified_ = false;
-+    external_playback_queue_.push_back(std::move(task));
++    ext->playback_queue.push_back(std::move(frame));
 +    audio_queue_cv_.notify_all();
 +    return ExternalAudioWriteResult::kAccepted;
 +}
@@ -737,7 +827,9 @@ index 7f7582b5..608d0306 100644
 +        } else if (turn_id > external_cancelled_turn_id_) {
 +            external_cancelled_turn_id_ = turn_id;
 +        }
-+        external_playback_queue_.clear();
++        if (auto* ext = external_buffers_.GetLocked()) {
++            ext->playback_queue.clear();
++        }
 +        audio_queue_cv_.notify_all();
 +        audio_queue_cv_.wait(lock, [this]() { return !output_in_flight_; });
 +        external_playback_turn_id_ = 0;
@@ -766,17 +858,18 @@ index 7f7582b5..608d0306 100644
      if (!codec_->output_enabled()) {
          esp_timer_stop(audio_power_timer_);
          esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
-@@ -787,7 +1353,8 @@ void AudioService::PlaySound(const std::string_view& ogg) {
+@@ -787,7 +1421,9 @@ void AudioService::PlaySound(const std::string_view& ogg) {
  
  bool AudioService::IsIdle() {
      std::lock_guard<std::mutex> lock(audio_queue_mutex_);
 -    return audio_encode_queue_.empty() && IsPlaybackDrainedLocked() && audio_testing_queue_.empty();
-+    return external_route_lease_ == 0 && external_capture_queue_.empty() &&
++    const auto* ext = external_buffers_.GetLocked();
++    return external_route_lease_ == 0 && (ext == nullptr || ext->capture_queue.empty()) &&
 +           audio_encode_queue_.empty() && IsPlaybackDrainedLocked() && audio_testing_queue_.empty();
  }
  
  bool AudioService::IsPlaybackIdle() {
-@@ -799,6 +1366,10 @@ void AudioService::ResetDecoder() {
+@@ -799,6 +1435,10 @@ void AudioService::ResetDecoder() {
      bool notify_drained = false;
      {
          std::lock_guard<std::mutex> lock(audio_queue_mutex_);
@@ -787,22 +880,30 @@ index 7f7582b5..608d0306 100644
          ++playback_generation_;
          std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
          if (opus_decoder_ != nullptr) {
-@@ -818,8 +1389,8 @@ void AudioService::ResetDecoder() {
+@@ -818,7 +1458,9 @@ void AudioService::ResetDecoder() {
  }
  
  bool AudioService::IsPlaybackDrainedLocked() const {
 -    return audio_decode_queue_.empty() && audio_playback_queue_.empty() && !decode_in_flight_ &&
--           !output_in_flight_;
++    const auto* ext = external_buffers_.GetLocked();
 +    return audio_decode_queue_.empty() && audio_playback_queue_.empty() &&
-+           external_playback_queue_.empty() && !decode_in_flight_ && !output_in_flight_;
++           (ext == nullptr || ext->playback_queue.empty()) && !decode_in_flight_ &&
+            !output_in_flight_;
  }
  
- bool AudioService::MarkPlaybackDrainedLocked() {
 diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
-index f8b510f6..21c0b427 100644
+index f8b510f6..bfa4c4ea 100644
 --- a/main/audio/audio_service.h
 +++ b/main/audio/audio_service.h
-@@ -40,6 +40,8 @@
+@@ -18,6 +18,7 @@
+ #include "esp_opus_dec.h"
+ #include "esp_opus_enc.h"
+ 
++#include "ai_service/external_audio_route_buffers.h"
+ #include "audio_codec.h"
+ #include "audio_debugger.h"
+ #include "audio_engine.h"
+@@ -40,6 +41,8 @@
  #define OPUS_FRAME_DURATION_MS 60
  #define MAX_ENCODE_TASKS_IN_QUEUE 2
  #define MAX_PLAYBACK_TASKS_IN_QUEUE 2
@@ -811,7 +912,7 @@ index f8b510f6..21c0b427 100644
  #define MAX_DECODE_PACKETS_IN_QUEUE (1200 / OPUS_FRAME_DURATION_MS)
  #define MAX_SEND_PACKETS_IN_QUEUE (2400 / OPUS_FRAME_DURATION_MS)
  #define AUDIO_TESTING_MAX_DURATION_MS 10000
-@@ -52,6 +54,8 @@
+@@ -52,6 +55,8 @@
  #define AS_EVENT_WAKE_WORD_RUNNING (1 << 1)
  #define AS_EVENT_AUDIO_PROCESSOR_RUNNING (1 << 2)
  #define AS_EVENT_AUDIO_INPUT_STOP_REQUEST (1 << 4)
@@ -820,7 +921,7 @@ index f8b510f6..21c0b427 100644
  
  #define AS_OPUS_GET_FRAME_DRU_ENUM(duration_ms)                  \
      ((duration_ms) == 5     ? ESP_OPUS_ENC_FRAME_DURATION_5_MS   \
-@@ -95,12 +99,52 @@ enum AudioTaskType {
+@@ -95,6 +100,29 @@ enum AudioTaskType {
      kAudioTaskTypeDecodeToPlaybackQueue,
  };
  
@@ -850,17 +951,14 @@ index f8b510f6..21c0b427 100644
  struct AudioTask {
      AudioTaskType type;
      std::vector<int16_t> pcm;
-     uint32_t timestamp = 0;
-     uint32_t playback_id = 0;
+@@ -103,6 +131,38 @@ struct AudioTask {
      uint32_t media_position_ms = 0;
-+    uint32_t external_route_lease = 0;
-+    uint32_t external_playback_generation = 0;
-+    uint32_t external_session_id = 0;
-+    uint32_t external_turn_id = 0;
-+    uint32_t external_sequence = 0;
-+    uint32_t external_sample_rate_hz = 16000;
-+    uint64_t external_timestamp_us = 0;
-+};
+ };
+ 
++#if defined(ESP_PLATFORM) && defined(__XTENSA__)
++static_assert(sizeof(AudioTask) == 28,
++              "AudioTask must stay at the 28-byte B2 Xtensa layout to prevent internal .bss growth");
++#endif
 +
 +struct ExternalAudioFrame {
 +    uint32_t session_id = 0;
@@ -870,10 +968,29 @@ index f8b510f6..21c0b427 100644
 +    uint64_t monotonic_timestamp_us = 0;
 +    bool aec_processed = false;
 +    std::vector<int16_t> pcm;
- };
- 
++};
++
++struct ExternalPlaybackFrame {
++    std::vector<int16_t> pcm;
++    uint32_t route_lease = 0;
++    uint32_t playback_generation = 0;
++    uint32_t session_id = 0;
++    uint32_t turn_id = 0;
++    uint32_t sequence = 0;
++    uint32_t sample_rate_hz = 16000;
++    uint64_t timestamp_us = 0;
++};
++
++struct ExternalAudioRouteBuffers {
++    qubito::ai::ExternalRouteRing<ExternalAudioFrame, MAX_EXTERNAL_CAPTURE_FRAMES> capture_queue;
++    qubito::ai::ExternalRouteRing<ExternalPlaybackFrame, MAX_EXTERNAL_PLAYBACK_FRAMES>
++        playback_queue;
++};
++
  struct DebugStatistics {
-@@ -141,6 +185,26 @@ public:
+     uint32_t input_count = 0;
+     uint32_t decode_count = 0;
+@@ -141,6 +201,26 @@ public:
  
      void SetCallbacks(AudioServiceCallbacks& callbacks);
  
@@ -900,7 +1017,7 @@ index f8b510f6..21c0b427 100644
      bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
      std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
      void PlaySound(const std::string_view& sound);
-@@ -156,9 +220,11 @@ private:
+@@ -156,9 +236,11 @@ private:
      void* opus_encoder_ = nullptr;
      void* opus_decoder_ = nullptr;
      std::mutex decoder_mutex_;
@@ -912,7 +1029,7 @@ index f8b510f6..21c0b427 100644
  
      // Encoder/Decoder state
      int encoder_sample_rate_ = 16000;
-@@ -178,7 +244,7 @@ private:
+@@ -178,7 +260,7 @@ private:
      TaskHandle_t audio_input_task_handle_ = nullptr;
      TaskHandle_t audio_output_task_handle_ = nullptr;
      TaskHandle_t opus_codec_task_handle_ = nullptr;
@@ -921,12 +1038,13 @@ index f8b510f6..21c0b427 100644
      std::condition_variable audio_queue_cv_;
      // Testing records up to AUDIO_TESTING_MAX_DURATION_MS, then swaps into the
      // decode queue. Both queues must share this capacity so swap() is valid.
-@@ -190,6 +256,22 @@ private:
+@@ -190,6 +272,23 @@ private:
          audio_testing_queue_;
      FixedQueue<AudioTask, MAX_ENCODE_TASKS_IN_QUEUE> audio_encode_queue_;
      FixedQueue<AudioTask, MAX_PLAYBACK_TASKS_IN_QUEUE> audio_playback_queue_;
-+    FixedQueue<ExternalAudioFrame, MAX_EXTERNAL_CAPTURE_FRAMES> external_capture_queue_;
-+    FixedQueue<AudioTask, MAX_EXTERNAL_PLAYBACK_FRAMES> external_playback_queue_;
++    qubito::ai::LazyExternalBufferSlot<ExternalAudioRouteBuffers> external_buffers_;
++    static_assert(sizeof(external_buffers_) == sizeof(void*),
++                  "External route buffers must remain pointer-sized in AudioService");
 +    uint32_t next_external_route_lease_ = 0;
 +    uint32_t external_route_lease_ = 0;
 +    uint32_t external_route_session_id_ = 0;
@@ -944,7 +1062,7 @@ index f8b510f6..21c0b427 100644
      bool decode_in_flight_ = false;
      bool output_in_flight_ = false;
      bool playback_drained_notified_ = true;
-@@ -215,6 +297,9 @@ private:
+@@ -215,6 +314,9 @@ private:
      void AudioOutputTask();
      void OpusCodecTask();
      void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
