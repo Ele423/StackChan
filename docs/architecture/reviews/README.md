@@ -301,3 +301,13 @@ These review documents record design and source reviews. They do not, by themsel
 
 - **Post-C1 Audio-Quality Investigation Plan (`AQ-1` Caption Sync & `AQ-2` Audio Continuity)** — [`../Post-C1-Gemini-Audio-Quality-Plan.md`](../Post-C1-Gemini-Audio-Quality-Plan.md)  
   Evidence-first post-closure investigation plan preserving Phase C1 closure (`7030d4b`) and Frozen B2 (`ota_1`). Separates `AQ-1` (caption lead of `~3.4–8.2 s` already quantified from PR #9 `dec_pk` logs + `gemini_live_provider.cpp:885-889` immediate display scheduling) from `AQ-2` (intermittent voice breakup, where existing PR #9 logs rule out false barge-ins and prebuffer timeouts while flagging `dec_max = 379.5–781.7 ms` in `gemini_downlink`). Proposes a strict 3-phase sequence for Claude & ChatGPT alignment: (1) isolated diagnostic-only instrumentation measuring `AudioOutputTask` mid-turn underruns/gaps, `gemini_downlink` decode vs. preemption/network gaps, and exact caption-arrival vs. playback-progress lead (`ms`) with zero buffer/priority/functional changes; (2) targeted `AQ-2` continuity fix based strictly on measured data; and (3) playback-anchored `AQ-1` caption sync with barge-in discard. **Plan only; zero code or device operations authorized.**
+
+- **Claude Audio-Quality Plan Review 1** — [`review_PostC1_AudioQuality_Plan_Claude_2026-12-31_Review-1.md`](review_PostC1_AudioQuality_Plan_Claude_2026-12-31_Review-1.md)  
+  Review of the plan at `4babe26`. **Agrees**:
+  - captions are shown on arrival while audio is buffered, matching the `dec_pk/48` backlogs of 3.4–7.2 s;
+  - false barge-ins and prebuffer timeouts are ruled out from the logs;
+  - queue starvation is the leading suspect, not yet proven.
+  
+  Answers the three alignment questions: the Phase 1 metrics are sufficient; use one packed `std::atomic<uint64_t>` playback-progress value polled by `gemini_downlink`, built in Phase 1; Phase 1 → 2 → 3 with no combined speculative PR.
+  
+  Two Phase 1 additions: time each underrun from the start of its reply, and keep new counters in the lazily allocated PSRAM route buffers (116 B headroom under the 3,900 B singleton guard). Notes that `dec_max`, `cap_drop` and `tx_max` all point to core 0 contention. **Plan agreed; C1 stays closed.**
