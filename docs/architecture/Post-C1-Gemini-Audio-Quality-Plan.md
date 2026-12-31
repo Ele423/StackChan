@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-31 *(Revision 2; incorporates all six ChatGPT Review 1 clarifications [`71b15dc`](reviews/review_PostC1_AudioQuality_Plan_ChatGPT_2026-12-31_Review-1.md) and both Claude Review 1 additions [`568c762`](reviews/review_PostC1_AudioQuality_Plan_Claude_2026-12-31_Review-1.md))*  
 **Repository:** `Ele423/StackChan`  
-**Status:** **LOCKED PLAN — READY FOR SEPARATE PHASE 1 OWNER AUTHORIZATION.** Zero code, `sdkconfig`, workflow, branch, CI, or device operations are made or authorized by this document.  
+**Status:** **LOCKED PLAN — PHASE 1 DEFERRED PENDING C2 EXPERIENCE.** The diagnostic-only branch `post-c1-audio-quality-phase1-diagnostics` is preserved at the PR #9 baseline (`9ccda24`), with no implementation commits. No Phase 1 implementation, CI/build, or device activity is currently planned.  
 **Closure Preservation:** Phase C1 remains **CLOSED** under the owner-chosen Gemini-only qualification on PR #9 (`9ccda24`) recorded in [`C1-PR9-Gemini-Only-Closure-Report.md`](C1-PR9-Gemini-Only-Closure-Report.md) (`7030d4b`). This plan tracks two post-closure voice-UX quality issues independently without reopening Phase C1.
 
 ---
@@ -43,7 +43,9 @@ Testing the three candidate causes against our existing PR #9 logs:
 
 *(Phase 1 -> Phase 2 -> Phase 3 is a **controlled sequencing decision** to keep root causes isolated; `AQ-1` and `AQ-2` are technically independent, and neither phase automatically authorizes the next or speculative changes if an earlier phase is inconclusive.)*
 
-### Phase 1 — Isolated Diagnostic-Only Baseline *(Zero Behavioral Changes)*
+### Phase 1 — Isolated Diagnostic-Only Baseline *(Deferred; Not Implemented)*
+
+**Deferral record (2026-12-30):** Phase 1 implementation is intentionally deferred until experience with C2 (OpenAI) provides a useful cross-provider comparison. The existing branch [`post-c1-audio-quality-phase1-diagnostics`](https://github.com/Ele423/StackChan/tree/post-c1-audio-quality-phase1-diagnostics) is retained as a reference workspace based on PR #9 (`9ccda24`); it is currently identical to that baseline and contains no diagnostic implementation. This is a deferred investigation, **not a failed implementation**. No CI/build, flashing, OTA, slot switching, reboot, NVS, or device testing was performed for this deferral. Reconsider AQ-1 and AQ-2 as a separate post-C2 investigation; C2 does not automatically authorize Phase 1 work.
 
 #### 3.1 Hard Engineering & Overhead Constraints
 - **Zero behavioral changes:** Isolated on a dedicated diagnostic branch — **no** buffer resizing, **no** task-priority changes, **no** prebuffer tuning, **no** caption-delay changes, and **zero `sdkconfig` edits**. Diagnostic code is **not** merged into production unless explicitly approved.
@@ -96,4 +98,4 @@ Testing the three candidate causes against our existing PR #9 logs:
 - **Phase C1 stays closed (`7030d4b`).** No automatic PR series or scope expansion.
 - **Frozen B2 (`ota_1`, `10aa7140...6df`) stays untouched** and verified read-only after every hardware test.
 - **Gemini Live mode only:** Keep Qubito out of XiaoZhi mode throughout (the mandatory Layer 2 firmware-download-host block is not deployed; XiaoZhi remains held).
-- **Separate explicit owner authorizations required** before creating the Phase 1 diagnostic branch, running CI/flashing, or executing any device run.
+- **Phase 1 is deferred**; the existing diagnostic branch is preserved but contains no implementation. Any future implementation, CI/build, flashing, or device run requires a fresh, separately scoped owner decision.
